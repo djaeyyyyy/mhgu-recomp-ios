@@ -413,8 +413,20 @@ static uint32_t reserve_pool(uint32_t type, uint32_t blocks) {
 
 static void mem_reserve(void) {
     const char *e = getenv("MHGU_VK_RESERVE_MB");
-    long mb = e ? atol(e) : RESERVE_MB;
-    if (mb <= 0) { LOG("[vk] device memory: none set aside (MHGU_VK_RESERVE_MB)\n"); return; }
+long mb;
+if (e) {
+    mb = atol(e);
+}
+#ifdef __APPLE__
+else {
+    mb = 0;
+}
+#else
+else {
+    mb = RESERVE_MB;
+}
+#endif
+if (mb <= 0) { LOG("[vk] device memory: none set aside (MHGU_VK_RESERVE_MB)\n"); return; }
     uint32_t ti = probe_type(true), tb = probe_type(false);
     if (ti == UINT32_MAX) return;
     const VkPhysicalDeviceMemoryProperties *mp;
