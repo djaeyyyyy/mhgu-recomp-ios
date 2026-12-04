@@ -788,6 +788,15 @@ static bool memory_short(uint64_t now) {
     return shrt;
 }
 #endif
+static uint64_t trim_idle_ns(uint64_t now, uint64_t normal_idle) {
+    if (trim_now) return 0;
+#ifdef __ANDROID__
+    return memory_short(now) ? 2000000000ull : normal_idle;
+#else
+    (void)now;
+    return normal_idle;
+#endif
+}
 
 static void staging_trim(void) {
 #ifdef __ANDROID__
