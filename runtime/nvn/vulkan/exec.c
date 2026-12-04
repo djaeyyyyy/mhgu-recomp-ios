@@ -620,8 +620,11 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
 // chunk took 31-40 ms on an RX 6800 XT (its memory zeroed and mapped; render thread, vk_lock held: MHGU_HITCHLOG's
 // staging-chunk), and a hunt had made 3.
 //   MHGU_VK_STAGING=<n>   chunks made at start-up (default 4; 0: none, each made when needed)
-#define CHUNK_SIZE (32ull << 20)
+#ifdef __APPLE__
+#define CHUNKS_AHEAD 1
+#else
 #define CHUNKS_AHEAD 4
+#endif
 typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, picked_ns; } Chunk;
 static Chunk *chunks;
 static int nchunks, active = -1;
