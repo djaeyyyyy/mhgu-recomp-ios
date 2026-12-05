@@ -35,6 +35,7 @@ static uint64_t g_lo, g_hi;
 
 enum { CHUNK_FREE = 0, CHUNK_BUSY, CHUNK_READY };
 static _Atomic unsigned char g_chunk[MAX_CHUNKS];
+static _Atomic uint64_t g_guest_mapped;  // bytes of the window backed so far (the [ios-mem] line)
 
 static bool chunk_back(uint64_t base) {
     void *p = mmap((void *)(uintptr_t)base, COMMIT_CHUNK, PROT_READ | PROT_WRITE,
@@ -51,6 +52,7 @@ static bool lazy_commit(uint64_t a) {
     if (atomic_compare_exchange_strong(&g_chunk[idx], &expect, CHUNK_BUSY)) {
         bool ok = chunk_back(g_lo + idx * COMMIT_CHUNK);
         atomic_store(&g_chunk[idx], ok ? CHUNK_READY : CHUNK_FREE);
+        if (ok) atomic_fetch_add_explicit(&g_guest_mapped, COMMIT_CHUNK, memory_order_relaxed);
         return ok;
     }
     while (atomic_load(&g_chunk[idx]) == CHUNK_BUSY) atomic_thread_fence(memory_order_acquire);
@@ -490,6 +492,8 @@ static void mhgu_restore_game_folder_bookmark(NSString *docPath) {
     fprintf(stderr, "[files] restored game-folder access: %s\n", url.path.UTF8String);
 }
 
+#include "darwin_memory.inc"
+
 void plat_setup_ios_documents(void) {
     @autoreleasepool {
         static bool s_log_opened = false;
@@ -634,11 +638,13 @@ void plat_setup_ios_documents(void) {
         fprintf(stderr, "[plat] Documents initialized at: %s\n", [docPath UTF8String]);
         fprintf(stderr, "[plat] Vulkan driver pipeline cache disabled on iOS; app shader caches remain enabled\n");
         fflush(stderr);
+        ios_memory_start();  // (log.txt is open now)
     }
 }
 
 // Early constructor so logging and filesystem setup run before UIApplicationMain
 __attribute__((constructor(101))) static void darwin_early_log_init(void) {
+    ios_memory_apply_environment();  // before MoltenVK and the renderer read their settings
     plat_setup_ios_documents();
 }
 
