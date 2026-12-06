@@ -15,6 +15,7 @@
 #include "gamefolder.h"
 #include "gamelib.h"
 #include "hle.h"
+void gather_init(void);
 #include "hle/flexcancel.h"
 #include "hle/itembar.h"
 #include "hle/mousemenu.h"
