@@ -167,7 +167,7 @@ jobs:
           ASSETS_REPO: ${{ secrets.PRIVATE_ASSETS_REPO }}
         run: |
           mkdir -p _private_assets/extracted _private_game/exefs
-          gh release download -R "$ASSETS_REPO" -D _private_assets
+                    gh release download -R "$ASSETS_REPO" -D _private_assets -p '*'
 
           for z in _private_assets/*.zip; do
             [ -f "$z" ] && unzip -q "$z" -d _private_assets/extracted -x "__MACOSX/*"
