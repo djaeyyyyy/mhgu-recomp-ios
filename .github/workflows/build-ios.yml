@@ -153,6 +153,57 @@ jobs:
           curl -fL -o third_party/zstd/zstd-1.5.7.tar.gz https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
           echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  third_party/zstd/zstd-1.5.7.tar.gz" | shasum -a 256 -c -
 
+      - name: Restore generated/ sources
+        id: cache-gen-src
+        uses: actions/cache@v4
+        with:
+          path: generated
+          key: ios-gen-src-v1.4.0-${{ hashFiles('tools/**', 'runtime/hle/hle_symbols.txt', 'Makefile') }}
+
+      - name: Fetch private exefs & run make gen
+        if: steps.cache-gen-src.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_ASSETS_TOKEN }}
+          ASSETS_REPO: ${{ secrets.PRIVATE_ASSETS_REPO }}
+        run: |
+          if [ -z "$GH_TOKEN" ] || [ -z "$ASSETS_REPO" ]; then
+            echo "::error::Secret PRIVATE_ASSETS_TOKEN atau PRIVATE_ASSETS_REPO belum terpasang."
+            exit 1
+          fi
+
+          mkdir -p _private_assets/extracted _private_game/exefs
+          gh release download -R "$ASSETS_REPO" -D _private_assets -p "*"
+
+          for z in _private_assets/*.zip; do
+            [ -f "$z" ] && unzip -q "$z" -d _private_assets/extracted -x "__MACOSX/*"
+          done
+          for t in _private_assets/*.tar.gz _private_assets/*.tgz; do
+            [ -f "$t" ] && tar -xzf "$t" -C _private_assets/extracted
+          done
+
+          MAIN_BIN=$(find _private_assets -type f -name main ! -path "*/__MACOSX/*" | head -n 1)
+          SDK_BIN=$(find _private_assets -type f -name sdk ! -path "*/__MACOSX/*" | head -n 1)
+          if [ -z "$MAIN_BIN" ] || [ -z "$SDK_BIN" ]; then
+            echo "::error::File exefs main atau sdk tidak ditemukan di release $ASSETS_REPO."
+            exit 1
+          fi
+
+          cp "$MAIN_BIN" _private_game/exefs/main
+          cp "$SDK_BIN" _private_game/exefs/sdk
+
+          python3 -m venv tools/venv
+          tools/venv/bin/pip install --quiet lz4 || true
+
+          make gen GAME=_private_game
+          rm -rf _private_assets _private_game
+
+      - name: Verify generated/ exists
+        run: |
+          if [ ! -d generated/main ] || [ ! -d generated/sdk ]; then
+            echo "::error::Folder generated/ belum terbentuk. Periksa secret PRIVATE_ASSETS_TOKEN & PRIVATE_ASSETS_REPO."
+            exit 1
+          fi
+
       # The game code's objects: their sources are newer after a checkout, so they are touched once restored.
       - name: Restore game code objects
         id: cache-gen
