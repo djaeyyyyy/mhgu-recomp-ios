@@ -161,7 +161,7 @@ jobs:
           key: ios-gen-src-v1.4.0-${{ hashFiles('tools/**', 'runtime/hle/hle_symbols.txt', 'Makefile') }}
 
       - name: Fetch private exefs & run make gen
-        if: steps.cache-gen-src.outputs.cache-hit != 'true' && secrets.PRIVATE_ASSETS_TOKEN != ''
+        if: steps.cache-gen-src.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ secrets.PRIVATE_ASSETS_TOKEN }}
           ASSETS_REPO: ${{ secrets.PRIVATE_ASSETS_REPO }}
