@@ -1053,7 +1053,9 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Performance", "Shadows", shadows, false),
     ON_OFF("Performance", "Grass", grass, false),
     ON_OFF("Performance", "Effects", effects, false),
+#ifndef MHGU_IOS
     ON_OFF("Performance", "Bloom", bloom, false),
+#endif
     {"Performance", "AdrenoFix", SET_CHOICE, F(adreno_fix), 0, 0, 0, "Auto,Off", NULL, true, ERR_MISC},
 #ifdef __ANDROID__
     ON_OFF("Performance", "ShowStats", show_stats, false),
