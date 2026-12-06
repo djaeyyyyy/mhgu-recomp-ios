@@ -17,15 +17,7 @@ void chat_bubble_finger(bool up, float fx, float fy);
 void chat_bubble_size(float s);
 float chat_bubble_scale(void);
 void chat_bubble_reset(void);
-bool chat_bubble_shown(void);
-void chat_bubble_place(float *x, float *y, float *size);
-void chat_bubble_preview(float x, float y, float size);
-void chat_bubble_commit(void);
-void chat_bubble_edit_selected(bool selected);
-void chat_panel_preview_size(float s);
-void chat_panel_size(float s);
-float chat_panel_scale(void);
-void chat_panel_reset(void);
+bool chat_bubble_on(void);  // (Chat > Options > Chat button: the touch controls' editor places it while it is on)
 
 #ifdef __cplusplus
 }

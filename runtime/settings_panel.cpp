@@ -4746,6 +4746,8 @@ void profile_slot_rows(std::vector<Row> &r) {
         s_prof_arm.clear(), s_prof_said.clear();
 #ifdef __ANDROID__
         if (touch_profile_export_app(n)) ui_request_activity("exportProfile");
+#elif defined(MHGU_IOS)
+        touch_profile_export_app(n);
 #else
         pc_profile_export(n);
 #endif
@@ -4761,6 +4763,8 @@ void profile_slot_rows(std::vector<Row> &r) {
 #ifdef __ANDROID__
         touch_profile_import_wait(n);
         ui_request_activity("importProfile");
+#elif defined(MHGU_IOS)
+        touch_profile_import_wait(n);
 #else
         pc_profile_import(n);
 #endif
