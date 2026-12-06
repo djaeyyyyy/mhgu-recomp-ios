@@ -398,6 +398,7 @@ $(O)/rt/%.o: runtime/%.cpp $(RT_HDRS)
 	$(CXX) -std=gnu++17 $(IMGUIFLAGS) $(RTFLAGS) $(if $(and $(filter runtime/overlay.cpp,$<),$(filter 1,$(NULL_GPU))),-DMHGU_NULL_BACKEND) -c $< -o $@
 
 $(O)/rt/platform/darwin.o: RTFLAGS += -x objective-c
+$(O)/rt/platform/darwin.o: $(wildcard runtime/platform/*.inc)
 
 $(O)/rt/chat/chat_ws_apple.o: runtime/chat/chat_ws_apple.cpp $(RT_HDRS)
 	@mkdir -p $(dir $@)

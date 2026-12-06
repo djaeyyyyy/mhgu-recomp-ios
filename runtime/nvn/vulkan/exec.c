@@ -32,6 +32,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>  // ftruncate (mingw pulls it in through another header; POSIX does not)
+#ifdef MHGU_IOS
+#include <os/proc.h>  // os_proc_available_memory (iOS 13+)
+#endif
 
 #include "../../kernel.h"
 #include "fsr.h"
@@ -753,10 +756,10 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     return (VkSpan){chunks[pick].buf, 0, chunks[pick].ptr};
 }
 
-// Phones: a chunk the ring hasn't taken for STAGING_IDLE_NS goes back to the system. The ring takes the first free chunk
-// in order, so the ones it needs every frame stay, and those a burst made (an area's textures, decoded on a Mali to 4 to
-// 8 times their size) don't stay for good (#59, #156: a 2.8 GB phone closed by Android). One is always kept.
-// MHGU_VK_STAGING_TRIM=0: kept for good, as before.
+// Phones (Android and iOS): a chunk the ring hasn't taken for STAGING_IDLE_NS goes back to the system. The ring takes
+// the first free chunk in order, so the ones it needs every frame stay, and those a burst made (an area's textures,
+// decoded on the CPU to 4 to 8 times their size) don't stay for good (#59, #156: a 2.8 GB phone closed by Android). One
+// is always kept. MHGU_VK_STAGING_TRIM=0: kept for good, as before.
 #define STAGING_IDLE_NS 8000000000ull
 
 #ifdef __ANDROID__
@@ -784,13 +787,50 @@ static bool memory_short(uint64_t now) {
     said |= shrt;
     return shrt;
 }
+#elif defined(MHGU_IOS)
+// (iOS, the staging trim below) short of memory: the app may allocate less than MHGU_LOWMEM_MB (350) more before Jetsam
+// ends it (os_proc_available_memory, read at most every 2 s), or a memory warning came in the last 10 s. Then what is idle
+// goes after 2 s, not 8.
+static _Atomic uint64_t warned_until_ns;
+
+// Any thread (platform/darwin_memory.inc): only notes the time. The submitting thread does the trim at its next submit.
+void vk_memory_warning(void) {
+    atomic_store_explicit(&warned_until_ns, plat_now_ns() + 10000000000ull, memory_order_relaxed);
+}
+
+static bool memory_short(uint64_t now) {
+    static uint64_t next;
+    static size_t limit;
+    static bool shrt, said;
+    if (now < atomic_load_explicit(&warned_until_ns, memory_order_relaxed)) return true;
+    if (!limit) {
+        const char *e = getenv("MHGU_LOWMEM_MB");
+        limit = (size_t)(e && atoi(e) > 0 ? atoi(e) : 350) << 20;
+    }
+    if (now < next) return shrt;
+    next = now + 2000000000ull;
+    size_t left = os_proc_available_memory();
+    shrt = left > 0 && left < limit;  // (0: not known)
+    if (shrt && !said) LOG("[vk] memory short (%zu MB left): idle staging memory goes after 2 s\n", left >> 20);
+    said |= shrt;
+    return shrt;
+}
 #endif
 
 static void staging_trim(void) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(MHGU_IOS)
     static uint64_t next;
     static int on = -1;
-    if (on < 0) { const char *e = getenv("MHGU_VK_STAGING_TRIM"); on = !e || atoi(e) != 0; }
+    if (on < 0) {
+        const char *e = getenv("MHGU_VK_STAGING_TRIM");
+#ifdef MHGU_IOS
+        // (iOS: off unless the memory profile of platform/darwin_memory.inc, for under 7 GB of RAM, turns it on: a
+        // bigger iPhone keeps the chunks made at the start)
+        on = e && atoi(e) != 0;
+#else
+        on = !e || atoi(e) != 0;
+#endif
+    }
     uint64_t now = plat_now_ns();
     if (!on || (now < next && !trim_now) || nchunks <= 1) return;
     next = now + 1000000000ull;
