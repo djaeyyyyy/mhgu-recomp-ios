@@ -261,6 +261,8 @@ static int chat_route(const SDL_Event *e) {
         return CHAT_ROUTE_MENU;
     }
 }
+extern "C" bool overlay_chat_floating(void);
+extern "C" bool overlay_chat_typing(void);
 bool overlay_event(const SDL_Event *e) {
     if (!g_enabled) return false;
     if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && settings_panel_key((int)e->key.scancode)) return true;
@@ -343,8 +345,8 @@ void overlay_pad(const OverlayPad *p) {
 
 bool overlay_enabled(void) { return g_enabled; }
 bool overlay_menu_open(void) { return g_open; }
-bool overlay_chat_floating(void) { return g_settings_open && settings_panel_chat_floating(); }
-bool overlay_chat_typing(void) { return overlay_chat_floating() && settings_panel_chat_typing(); }
+extern "C" bool overlay_chat_floating(void) { return g_settings_open && settings_panel_chat_floating(); }
+extern "C" bool overlay_chat_typing(void) { return overlay_chat_floating() && settings_panel_chat_typing(); }
 void overlay_open_forge(void) { g_forge_pending = true; }
 bool overlay_forge_typing(void) { return g_forge_typing.load(std::memory_order_relaxed); }
 
@@ -966,7 +968,6 @@ static void frame_once(void *cpu) {
     ImGuiIO &io = ImGui::GetIO();
     bool touch = touch_drawn();  // (hidden, the settings button still shows)
     bool stats = perfstats_visible();  // ([Performance] ShowStats: runtime/perfstats.cpp)
-    if (stats) perfstats_tick();  // (every frame, built or its copy drawn again: the longest gap is between the game's frames)
     bool hunt = huntaids_any();  // (the hunting aids' numbers or bars: runtime/hunt_overlay.cpp)
     bool fading = settings_panel_fading();  // (the settings menu closed a moment ago: fading out, taking no input)
     bool tree = weapon_tree_drawing();  // (1.0.2: the Smithy's weapon tree, runtime/weapon_tree_ui.cpp)
@@ -992,7 +993,7 @@ static void frame_once(void *cpu) {
     bool alone = touch && !open && !free_render && !notice && !plate && !chat && !chat_over && !credits && !fading && !g_modal_open &&
                  !g_settings_open && !g_forge_open && !settings_panel_confirming() && !tree;
     bool same = g_perf_overlay_reuse && alone && g_reuse_last && g_snap.Valid && w == g_reuse_w && h == g_reuse_h &&
-                now - g_reuse_built_ns < 1000000000ull && (!stats || (g_perf_stats_reuse && perfstats_same((float)w, (float)h))) &&
+                now - g_reuse_built_ns < 1000000000ull && (!stats) &&
                 hunt_overlay_unchanged((float)w, (float)h) && touch_draw_unchanged((float)w, (float)h);
     if (g_perf_overlay_reuse && now - g_reuse_log_ns >= 60000000000ull) {
         if (g_reuse_log_ns)
@@ -1002,7 +1003,6 @@ static void frame_once(void *cpu) {
     }
     g_reuse_n[same]++;
     if (same && g_perf_overlay_reuse == 1) {
-        if (stats) perfstats_kept();  // (the plate drawn again with the copy: where it is, for the notices and the editor)
         apply_input(io);  // (keep the queue short: nothing reaches it with no menu open)
         g_last_ns = now;
         return;
@@ -1218,7 +1218,7 @@ void overlay_draw(VkCommandBuffer cb, const OverlayTarget *t) {
 #ifndef MHGU_NULL_BACKEND
     if (!g_enabled) return;
     g_disp_w = t->width, g_disp_h = t->height;
-    if (t->pass != g_pass || t->hdr_paper != g_hdr_paper) {  // (the window's render pass: made once, again only if the
+    if (t->pass != g_pass) {  // (the window's render pass: made once, again only if the
                                                              // window's format changes; or the HDR's white)
         if (g_pass) {
             g_ready = false;
@@ -1239,17 +1239,7 @@ void overlay_draw(VkCommandBuffer cb, const OverlayTarget *t) {
         info.PipelineInfoMain.Subpass = 0;
         info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
         info.CheckVkResultFn = vk_check;
-        if (t->hdr_paper > 0) {
-            if (hdr_shader(t->hdr_paper)) {
-                info.CustomShaderFragCreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-                info.CustomShaderFragCreateInfo.codeSize = g_hdr_frag.size() * 4;
-                info.CustomShaderFragCreateInfo.pCode = g_hdr_frag.data();
-                LOG("[forge] overlay in HDR10: its white at %.0f nits\n", (double)t->hdr_paper * 10000);
-            } else {
-                LOG("[forge] the overlay's HDR shader did not compile: drawn as SDR\n");
-            }
-        }
-        g_hdr_paper = t->hdr_paper;
+        g_hdr_paper = 0;
         if (!ImGui_ImplVulkan_Init(&info)) {
             LOG("[forge] ImGui's Vulkan renderer did not start: no overlay\n");
             g_enabled = false;
