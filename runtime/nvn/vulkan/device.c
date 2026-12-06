@@ -6,7 +6,6 @@
 //                          none (the R9's driver), Off: immediate. MHGU_VK_PRESENT=fifo|mailbox|immediate picks the present mode directly.
 //   MHGU_SHOT_AT=<frame>[,<frame>...]   save the window image at those presented frames as shots/frame_N.png
 //   MHGU_FPS=1             frames per second in the log every 2 s
-//   MHGU_NO_VK_PIPELINE_CACHE=1  don't load or save the driver's persistent pipeline cache (diagnostic)
 //   MHGU_VK_RESERVE_MB=<n> desktop: device memory set aside at start-up (default 1024; 0 none: see mem_reserve)
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -18,8 +17,10 @@
 #include <unistd.h>
 #ifdef __ANDROID__
 #include <android/api-level.h>  // (create_swapchain: Android 10's libvulkan)
+#include <jni.h>  // (vk_screen_hdr_nits)
 #endif
 
+#include "../../colour_filter.h"
 #include "../../overlay.h"
 #include "fsr.h"
 #include "fsr4.h"
@@ -84,22 +85,45 @@ static void disable_overwolf_layers(void) {
 }
 
 static uint32_t instance_api;  // the Vulkan version asked of the instance
+// HDR output ([Colour] HDR, runtime/colour_filter.h): VK_EXT_swapchain_colorspace asked of the instance only when it is on
+// (nothing changes for anyone else), and the window image made HDR10 (A2B10G10R10 or A2R10G10B10 with ST 2084) when the
+// surface offers it; where it doesn't, or the swapchain can't be made so, it is made as always (SDR) and the log says
+// why. sc_hdr: the swapchain in use is HDR10 (exec.c vk_present_draw encodes the picture for it, overlay.cpp the overlay).
+// (1.0.1) On Android the extension is also asked, with the output off, where the screen says it has HDR10: Android's
+// loader lists a surface's HDR colour spaces only to an instance that has it, and the menu's HDR row shows only where
+// the surface offers HDR10 (surface_hdr10, from the first swapchain's formats). An Anbernic RG406V's screen says HDR10
+// (500 nits) and its surface offers none: the row showed, and On stayed SDR.
+static bool hdr_ext, sc_hdr;
+static int surface_hdr10 = -1;  // the window's surface offers an HDR10 format: 1 yes, 0 no, -1 not looked yet
+static const char *hdr_why;  // (the menu: why the picture stays SDR with HDR on; NULL: it is HDR, or HDR is off)
+static float hdr_peak = -2;  // the screen's peak for HDR10 in nits (0 unknown, -1 none, -2 not asked yet)
+// MHGU_HDR_TEST=1 (tests, a screen without HDR): the HDR10 encoding drawn into the SDR window image all the same (the
+// picture looks wrong on the screen; a screenshot holds the PQ values, to check them), the screenshots left as they are
+static bool hdr_test;
+bool vk_window_hdr(void) { return sc_hdr || hdr_test; }
+const char *vk_hdr_fallback(void) { return g_config.hdr ? hdr_why : NULL; }
+bool vk_surface_hdr10(void) { return surface_hdr10 > 0; }  // (the menu's HDR row on Android: settings_panel.cpp)
+// The overlay in an HDR10 window image: its white at the paper white of the start (overlay.cpp compiles its shader for
+// it; 0: SDR)
+static float overlay_hdr_paper(void) {
+    if (!vk_window_hdr()) return 0;
+    return hdr_params(g_config.hdr_brightness, 0, 0).paper;
+}
+
 extern bool maxwell_no_int64;   // (nvn/maxwell/translate.c)
 
 static uint32_t msaa_floor(uint32_t s);
 bool vk_gpu_adreno(void);
 #ifdef __ANDROID__
 PFN_vkGetInstanceProcAddr gpu_driver_loader(void);  // (platform/android_gpu.c)
+bool gpu_driver_custom(void);
+const char *gpu_driver_shown(void);
 bool gpu_driver_surface(SDL_Window *win, VkInstance inst, VkSurfaceKHR *out);
 void gpu_driver_good(void);
 void gpu_driver_check(void);  // (the device made: the player's driver is the one running, or it is given up)
 #define make_surface() gpu_driver_surface(ui_window(), g_vk.inst, &g_vk.surface)
 #else
 #if defined(__APPLE__)
-// SDL's UIKit video backend creates and attaches UIKit views when it makes a Vulkan surface. The guest's
-// nvnDeviceInitialize (and surface recreation after resume) runs on a worker thread, so marshal that SDL video call
-// to the host main thread. ui_run() is already pumping SDL events while the guest runs, and wait_complete keeps the
-// guest thread from using the surface before UIKit has finished creating it.
 typedef struct {
     SDL_Window *window;
     VkInstance instance;
@@ -142,6 +166,34 @@ void vk_no_driver_box(const char *detail) {
 #endif
 }
 
+// The screen's HDR10, as Android says (GameActivity.hdrScreenNits): its peak in nits, 0 if it has HDR10 without saying
+// its peak, -1 if it has none. A desktop: 0 (the monitor may have it: Windows' HDR switch decides; the swapchain tells).
+float vk_screen_hdr_nits(void) {
+#ifdef __ANDROID__
+    if (hdr_peak > -2) return hdr_peak;
+    float r = -1;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = env ? (jobject)SDL_GetAndroidActivity() : NULL;
+    if (act) {
+        jclass cls = (*env)->GetObjectClass(env, act);
+        jmethodID m = cls ? (*env)->GetStaticMethodID(env, cls, "hdrScreenNits", "()F") : NULL;
+        if (m && !(*env)->ExceptionCheck(env)) r = (*env)->CallStaticFloatMethod(env, cls, m);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env), r = -1;
+        if (cls) (*env)->DeleteLocalRef(env, cls);
+        (*env)->DeleteLocalRef(env, act);
+    }
+    hdr_peak = r;
+    LOG("[vk] the screen's HDR10: %s (%.0f nits)\n", r < 0 ? "none" : "yes", r > 0 ? r : 0.0);
+    return r;
+#else
+    return 0;
+#endif
+}
+float vk_window_hdr_peak(void) {
+    float n = vk_screen_hdr_nits();
+    return n > 0 ? n : 0;
+}
+
 static void create_instance(void) {
 #ifdef __ANDROID__
     PFN_vkGetInstanceProcAddr loader = gpu_driver_loader();
@@ -169,6 +221,28 @@ static void create_instance(void) {
         if (!strcmp(ip[i].extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) surface_caps2 = true;
     free(ip);
     if (surface_caps2) ext[n_ext++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+#ifdef __ANDROID__
+    // (1.0.1: the output off, where the screen says it has HDR10: only to learn whether the surface offers HDR10, for the
+    // menu's row; the swapchain is made as always)
+    const bool hdr_probe = !g_config.hdr && vk_screen_hdr_nits() >= 0;
+#else
+    const bool hdr_probe = false;
+#endif
+    if (g_config.hdr || hdr_probe) {  // (HDR output on: the colour spaces it needs, if the loader has them)
+        vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
+        ip = calloc(ni ? ni : 1, sizeof *ip);
+        vkEnumerateInstanceExtensionProperties(NULL, &ni, ip);
+        for (uint32_t i = 0; i < ni; i++)
+            if (!strcmp(ip[i].extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) hdr_ext = true;
+        free(ip);
+        if (hdr_ext) ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
+        else if (g_config.hdr) hdr_why = "The graphics driver has no HDR colour spaces.";
+        if (g_config.hdr)
+            LOG("[vk] HDR output on: %s\n", hdr_ext ? "VK_EXT_swapchain_colorspace asked for" : "the loader has no VK_EXT_swapchain_colorspace, SDR");
+        else
+            LOG("[vk] HDR output off, the screen says HDR10: %s\n", hdr_ext ? "VK_EXT_swapchain_colorspace asked for, to see whether the surface offers HDR10"
+                                                                           : "the loader has no VK_EXT_swapchain_colorspace (no HDR row in the menu)");
+    }
     // MHGU_VK11=1: work as Vulkan 1.1 on a newer driver (tests what a 1.1 driver gets)
     instance_api = getenv("MHGU_VK11") ? VK_API_VERSION_1_1
                    : g_config.fsr && g_config.fsr_upscaler == FSR_UP_4 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2;  // (FSR 4's shaders use SPIR-V 1.6)
@@ -551,7 +625,7 @@ VkResult vk_create_buffer(const VkBufferCreateInfo *bi, VkBuffer *buf, VmaAlloca
 bool vk_gpu_powervr(void) {
     static int v = -1;
     if (v < 0 && g_vk.props.deviceName[0])
-        v = strstr(g_vk.props.deviceName, "PowerVR") != NULL || getenv("MHGU_VK_POWERVR") != NULL;
+        v = g_vk.props.vendorID == 0x1010 || strstr(g_vk.props.deviceName, "PowerVR") != NULL || getenv("MHGU_VK_POWERVR") != NULL;
     return v > 0;
 }
 
@@ -631,16 +705,121 @@ static void one_compiler_install(void) {
 #endif
 }
 
+// (1.0.1, diag) The device as a log someone else reads needs it, once at the start: its vendor and device ids, the
+// driver's version as its maker numbers it, the driver's own name and build text (VK_KHR_driver_properties / Vulkan 1.2:
+// an Adreno's "Driver Build: ..., Date: ..." line tells a system driver from a newer one), its conformance, the pipeline
+// cache's UUID (a driver update makes the saved cache useless), the memory heaps and types, the core features the
+// renderer could use that this GPU lacks, and every device extension (a player's report then needs no second log to
+// know whether the driver has one). A few calls at the start, nothing per frame.
+static const char *vendor_name(uint32_t v) {
+    switch (v) {
+    case 0x5143: return "Qualcomm";
+    case 0x13B5: return "ARM";
+    case 0x1010: return "Imagination";
+    case 0x10DE: return "NVIDIA";
+    case 0x1002: return "AMD";
+    case 0x8086: return "Intel";
+    case 0x144D: return "Samsung";
+    case 0x19E5: return "Huawei";
+    case 0x1AE0: return "Google";
+    case 0x10005: return "Mesa";
+    default: return "?";
+    }
+}
+
+static void log_device_info(VkExtensionProperties *ep, uint32_t ne) {
+    const VkPhysicalDeviceProperties *p = &g_vk.props;
+    uint32_t v = p->driverVersion;
+    char ver[48];
+    if (p->vendorID == 0x10DE)
+        snprintf(ver, sizeof ver, "%u.%u.%u", v >> 22, (v >> 14) & 0xff, (v >> 6) & 0xff);
+#ifdef _WIN32
+    else if (p->vendorID == 0x8086)
+        snprintf(ver, sizeof ver, "%u.%u", v >> 14, v & 0x3fff);
+#endif
+    else
+        snprintf(ver, sizeof ver, "%u.%u.%u", VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v));
+    static const char *const types[] = {"other", "integrated", "discrete", "virtual", "CPU"};
+    LOG("[vk] device: %s, vendor 0x%x (%s), device 0x%x, %s, api %u.%u.%u, driver 0x%x (%s)\n", p->deviceName, p->vendorID,
+        vendor_name(p->vendorID), p->deviceID, p->deviceType < 5 ? types[p->deviceType] : "?", VK_API_VERSION_MAJOR(p->apiVersion),
+        VK_API_VERSION_MINOR(p->apiVersion), VK_API_VERSION_PATCH(p->apiVersion), v, ver);
+    VkPhysicalDeviceDriverProperties drv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    bool have_drv = p->apiVersion >= VK_API_VERSION_1_2 || has_ext(ep, ne, "VK_KHR_driver_properties");
+    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = have_drv ? &drv : NULL};
+    vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+    if (have_drv)
+        LOG("[vk] driver: id %d, \"%.*s\", \"%.*s\", conformance %u.%u.%u.%u\n", (int)drv.driverID,
+            (int)sizeof drv.driverName, drv.driverName, (int)sizeof drv.driverInfo, drv.driverInfo, drv.conformanceVersion.major,
+            drv.conformanceVersion.minor, drv.conformanceVersion.subminor, drv.conformanceVersion.patch);
+    else
+        LOG("[vk] driver: no driver properties (neither Vulkan 1.2 nor VK_KHR_driver_properties)\n");
+#ifdef __ANDROID__  // (1.0.2, S12: whose driver this is, for the reports made with one of the player's own)
+    LOG("[vk] driver in use: %s%s\n", gpu_driver_custom() ? gpu_driver_shown() : "the system's",
+        gpu_driver_custom() ? " (the player's own, Graphics & Audio > Advanced > GPU driver)" : "");
+#endif
+    char uuid[2 * VK_UUID_SIZE + 1];
+    for (int i = 0; i < VK_UUID_SIZE; i++) snprintf(uuid + 2 * i, 3, "%02x", p->pipelineCacheUUID[i]);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
+    char line[1024];
+    int o = snprintf(line, sizeof line, "[vk] pipeline cache UUID %s; memory heaps:", uuid);
+    for (uint32_t h = 0; h < mp.memoryHeapCount && o < (int)sizeof line - 64; h++)
+        o += snprintf(line + o, sizeof line - o, "%s %u: %llu MB%s", h ? "," : "", h, (unsigned long long)(mp.memoryHeaps[h].size >> 20),
+                      mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? " device local" : "");
+    o += snprintf(line + o, sizeof line - o, "; types (heap, DL device local, HV host visible, HC coherent, CA cached, LA lazy):");
+    for (uint32_t t = 0; t < mp.memoryTypeCount && o < (int)sizeof line - 32; t++) {
+        VkMemoryPropertyFlags fl = mp.memoryTypes[t].propertyFlags;
+        o += snprintf(line + o, sizeof line - o, " %u:%u%s%s%s%s%s", t, mp.memoryTypes[t].heapIndex,
+                      fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? " DL" : "", fl & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? " HV" : "",
+                      fl & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ? " HC" : "", fl & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? " CA" : "",
+                      fl & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT ? " LA" : "");
+    }
+    LOG("%s\n", line);
+    VkPhysicalDeviceFeatures f;
+    vkGetPhysicalDeviceFeatures(g_vk.phys, &f);
+    struct { const char *name; VkBool32 on; } feats[] = {
+        {"geometryShader", f.geometryShader}, {"tessellationShader", f.tessellationShader}, {"depthClamp", f.depthClamp},
+        {"depthBiasClamp", f.depthBiasClamp}, {"fillModeNonSolid", f.fillModeNonSolid}, {"wideLines", f.wideLines},
+        {"largePoints", f.largePoints}, {"samplerAnisotropy", f.samplerAnisotropy}, {"textureCompressionBC", f.textureCompressionBC},
+        {"textureCompressionETC2", f.textureCompressionETC2}, {"textureCompressionASTC_LDR", f.textureCompressionASTC_LDR},
+        {"independentBlend", f.independentBlend}, {"dualSrcBlend", f.dualSrcBlend}, {"logicOp", f.logicOp},
+        {"multiDrawIndirect", f.multiDrawIndirect}, {"drawIndirectFirstInstance", f.drawIndirectFirstInstance},
+        {"occlusionQueryPrecise", f.occlusionQueryPrecise}, {"shaderInt64", f.shaderInt64}, {"shaderInt16", f.shaderInt16},
+        {"shaderFloat64", f.shaderFloat64}, {"fragmentStoresAndAtomics", f.fragmentStoresAndAtomics},
+        {"vertexPipelineStoresAndAtomics", f.vertexPipelineStoresAndAtomics}, {"shaderClipDistance", f.shaderClipDistance},
+        {"shaderCullDistance", f.shaderCullDistance}, {"imageCubeArray", f.imageCubeArray}, {"sampleRateShading", f.sampleRateShading},
+        {"shaderStorageImageExtendedFormats", f.shaderStorageImageExtendedFormats}, {"robustBufferAccess", f.robustBufferAccess},
+        {"fullDrawIndexUint32", f.fullDrawIndexUint32}, {"depthBounds", f.depthBounds}};
+    o = snprintf(line, sizeof line, "[vk] core features this GPU lacks:");
+    int lacks = 0;
+    for (size_t i = 0; i < sizeof feats / sizeof *feats && o < (int)sizeof line - 48; i++)
+        if (!feats[i].on) o += snprintf(line + o, sizeof line - o, " %s", feats[i].name), lacks++;
+    LOG("%s%s\n", line, lacks ? "" : " none of those the renderer looks at");
+    o = snprintf(line, sizeof line, "[vk] device extensions (%u):", ne);
+    for (uint32_t i = 0; i < ne; i++) {
+        const char *name = ep[i].extensionName;
+        if (!strncmp(name, "VK_", 3)) name += 3;  // (shorter lines: VK_ left out)
+        if (o + strlen(name) + 2 > 230) {
+            LOG("%s\n", line);
+            o = snprintf(line, sizeof line, "[vk]   ");
+        }
+        o += snprintf(line + o, sizeof line - o, " %s", name);
+    }
+    LOG("%s\n", line);
+}
+
 static void create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
+    log_device_info(ep, ne);
     const char *ext[32];
     uint32_t n_ext = 0;
     if (!g_vk.api12 && g_config.fsr) {
         LOG("[vk] FSR needs Vulkan 1.2: off\n");
         g_config.fsr = 0;
+        g_fsr_unavailable = "Vulkan 1.1";  // (its quality's 3D size scaled up plainly: fsr.c vk_fsr_init)
     }
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     bool mirror_ext = !g_vk.api12 && has_ext(ep, ne, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);  // (in 1.2: a feature)
@@ -868,13 +1047,10 @@ static void create_device(void) {
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g_vk.qfam};
     VK_CHECK(vkCreateCommandPool(g_vk.dev, &pi, NULL, &g_vk.pool));
 
-    // pipeline cache: cache/vk_pipelines.bin (written at exit). iOS bypasses the
-    // driver's persistent cache while keeping translated-program and SPIR-V caches;
-    // its opaque Metal-backed data was associated with graphics corruption on relaunch.
+    // pipeline cache: cache/vk_pipelines.bin (written at exit)
     size_t sz = 0;
     void *data = NULL;
-    const bool no_driver_cache = getenv("MHGU_NO_VK_PIPELINE_CACHE") != NULL;
-    FILE *fp = no_driver_cache ? NULL : fopen("cache/vk_pipelines.bin", "rb");
+    FILE *fp = fopen("cache/vk_pipelines.bin", "rb");
     if (fp) {
         fseek(fp, 0, SEEK_END);
         sz = (size_t)ftell(fp);
@@ -890,9 +1066,8 @@ static void create_device(void) {
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
     free(data);
-    if (no_driver_cache) LOG("[vk] the driver's pipeline cache disabled by MHGU_NO_VK_PIPELINE_CACHE\n");
-    else LOG("[vk] the driver's pipeline cache: %zu KB from the last run%s\n", sz >> 10,
-             !sz ? "" : taken ? "" : " (refused by the driver: begun empty)");
+    LOG("[vk] the driver's pipeline cache: %zu KB from the last run%s\n", sz >> 10,
+        !sz ? "" : taken ? "" : " (refused by the driver: begun empty)");
 }
 
 // (one write at a time: the background, the exit and the compile workers' saves, exec.c pcache_autosave)
@@ -900,7 +1075,7 @@ static pthread_mutex_t pcache_save_lock = PTHREAD_MUTEX_INITIALIZER;
 static size_t pipeline_cache_write(void);
 static void pipeline_cache_save(void) { vk_pipeline_cache_save(); }
 size_t vk_pipeline_cache_save(void) {
-    if (getenv("MHGU_NO_VK_PIPELINE_CACHE") || !g_vk.dev || !g_vk.pcache) return 0;
+    if (!g_vk.dev || !g_vk.pcache) return 0;
     pthread_mutex_lock(&pcache_save_lock);
     size_t kb = pipeline_cache_write();
     pthread_mutex_unlock(&pcache_save_lock);
@@ -961,7 +1136,9 @@ bool vk_gpu_adreno(void) {
     if (v < 0) {
         if (!g_vk.props.deviceName[0]) return false;  // (no device chosen yet)
         const char *e = getenv("MHGU_VK_ADRENO");
-        v = e ? atoi(e) != 0 : strstr(g_vk.props.deviceName, "Adreno") != NULL;
+        // (1.0.2, S12: by the GPU's vendor id too, Qualcomm's, so that a driver of the player's own with another name
+        // keeps the real GPU's rules; every system driver's name says Adreno as well)
+        v = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x5143 || strstr(g_vk.props.deviceName, "Adreno") != NULL;
         if (e) LOG("[vk] MHGU_VK_ADRENO=%d: the Adreno-only paths %s\n", v, v ? "taken" : "left out");
     }
     return v;
@@ -974,7 +1151,7 @@ bool vk_gpu_mali(void) {
     if (v < 0) {
         if (!g_vk.props.deviceName[0]) return false;  // (no device chosen yet)
         const char *e = getenv("MHGU_VK_MALI");
-        v = e ? atoi(e) != 0 : strstr(g_vk.props.deviceName, "Mali") != NULL;
+        v = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5 || strstr(g_vk.props.deviceName, "Mali") != NULL;  // (Arm's id)
     }
     return v;
 }
@@ -1067,13 +1244,16 @@ static int swapchain_vsync = -1;
 static int configured_msaa = -1;
 static bool swapchain_paced;  // FIFO, its presents timed to the display's vsyncs (Android: present_pacing.c)
 #ifdef __ANDROID__
-// Should the swapchain be the timed one now? (MHGU_PERF_PRESENT_TIME, the settings' VSync on, the FPS limit a whole fraction
-// of the display's rate; never with MHGU_VK_PRESENT or MHGU_VSYNC given)
+// Should the swapchain be the timed one now? (MHGU_PERF_PRESENT_TIME, the settings' VSync on - or Frame generation on, which
+// needs the timed presents whatever VSync says -, the FPS limit a whole fraction of the display's rate; never with
+// MHGU_VK_PRESENT or MHGU_VSYNC given). (1.0.2) With VSync off, FrameGen made no picture at all: the plain swapchain's
+// cadence is 1, "not half the refresh rate" (GU#262: 30 FPS on 60 Hz, VSync off, FIFO all the same, its driver having no
+// immediate mode)
 static bool paced_held;  // (paced_change: the plain swapchain for the rest of the session)
 static bool paced_wanted(void) {
     static int env = -1;
     if (env < 0) env = getenv("MHGU_VK_PRESENT") || getenv("MHGU_VSYNC");
-    return !env && !paced_held && config_live_vsync() && vk_pacing_fifo();
+    return !env && !paced_held && (config_live_vsync() || config_live_frame_gen()) && vk_pacing_fifo();
 }
 // (frame_begin) the swapchain made again because the timed one is wanted or no longer: a driver whose rate keeps changing
 // (a POCO X3 NFC said 120 Hz for one swapchain and 50 for the next, gu-native #203) made it again every 2 s. The fourth
@@ -1150,6 +1330,7 @@ static int turn_wanted(const VkSurfaceCapabilitiesKHR *caps) {
 }
 #endif
 
+static bool hdr_failed;  // (an HDR10 swapchain was refused once: SDR for the session)
 static void create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
 #ifdef __ANDROID__
@@ -1211,8 +1392,35 @@ static void create_swapchain(void) {
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, fmts);
     // scanout shows the bytes the game wrote: a UNORM swapchain (sRGB game images are read through UNORM views)
     VkSurfaceFormatKHR sf = fmts[0];
+    for (uint32_t i = 0; i < nf; i++)  // (the first sRGB one: the first of all, unless the colour spaces' extension adds others)
+        if (fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; break; }
     for (uint32_t i = 0; i < nf; i++)
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; break; }
+    // HDR output ([Colour] HDR): an HDR10 format if the surface offers one; else the one above, and why in the log (once)
+    VkSurfaceFormatKHR sdr = sf;
+    bool want_hdr = false;
+    int hdr10 = -1;  // (the surface's HDR10 format: an instance without the extension sees none)
+    for (uint32_t i = 0; i < nf && hdr_ext && hdr10 < 0; i++)
+        if (fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
+            (fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmts[i].format == VK_FORMAT_A2R10G10B10_UNORM_PACK32))
+            hdr10 = (int)i;
+    char list[400] = "";  // (the surface's formats, for the log)
+    for (uint32_t i = 0; i < nf && hdr10 < 0; i++)
+        snprintf(list + strlen(list), sizeof list - strlen(list), "%s%d/%d", i ? ", " : "", fmts[i].format, fmts[i].colorSpace);
+    if (surface_hdr10 < 0) {  // (the menu's HDR row, from the first swapchain's surface)
+        surface_hdr10 = hdr10 >= 0;
+        if (hdr_ext && !g_config.hdr)
+            LOG("[vk] HDR output off: the surface %s%s%s%s\n", hdr10 >= 0 ? "offers HDR10 (the menu shows the HDR row)" : "offers no HDR10 format",
+                hdr10 >= 0 ? "" : " (format/colour space: ", list, hdr10 >= 0 ? "" : "; no HDR row in the menu)");
+    }
+    if (g_config.hdr && hdr_ext && !hdr_failed) {  // (1.0.1: the extension may be there with the output off, for the row)
+        if (hdr10 >= 0) sf = fmts[hdr10], want_hdr = true;
+        static int nlog;
+        if (!want_hdr && !nlog++) {
+            LOG("[vk] HDR output on, but the surface offers no HDR10 format (format/colour space: %s): SDR\n", list);
+            hdr_why = "This screen or its driver offers no HDR10 picture.";
+        }
+    }
     uint32_t count = caps.minImageCount + 1 < 3 ? 3 : caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = caps.minImageCount > 8 ? caps.minImageCount : 8;
@@ -1250,8 +1458,27 @@ static void create_swapchain(void) {
     FullScreenExclusiveInfo fse = {.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT,
                                    .fullScreenExclusive = FULL_SCREEN_EXCLUSIVE_DISALLOWED};
     if (no_exclusive) ci.pNext = &fse;
+    if (want_hdr) {  // (HDR10 refused: made as always, and HDR not tried again this session)
+        VkResult hr = vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain);
 #ifdef __ANDROID__
-    VkResult cr = vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain);
+        if (hr == VK_ERROR_SURFACE_LOST_KHR || hr == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {  // (the app went to the background)
+            LOG("[vk] vkCreateSwapchainKHR (HDR10): %d (app in the background?)\n", hr);
+            if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
+            g_vk.swapchain = VK_NULL_HANDLE;
+            return;
+        }
+#endif
+        if (hr != VK_SUCCESS) {
+            LOG("[vk] the HDR10 swapchain (format %d) could not be made (%d): SDR\n", sf.format, hr);
+            hdr_failed = true, want_hdr = false, hdr_why = "The HDR picture could not be made on this phone.";
+            sf = sdr;
+            ci.imageFormat = sf.format, ci.imageColorSpace = sf.colorSpace;
+            ci.oldSwapchain = VK_NULL_HANDLE;  // (retired by the call that failed: destroyed below, as always)
+            g_vk.swapchain = VK_NULL_HANDLE;
+        }
+    }
+#ifdef __ANDROID__
+    VkResult cr = g_vk.swapchain && want_hdr ? VK_SUCCESS : vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain);
     if (cr != VK_SUCCESS) {
         LOG("[vk] vkCreateSwapchainKHR: %d (app in the background?)\n", cr);
         if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
@@ -1259,8 +1486,11 @@ static void create_swapchain(void) {
         return;
     }
 #else
-    VK_CHECK(vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain));
+    if (!want_hdr) VK_CHECK(vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain));
 #endif
+    sc_hdr = want_hdr;
+    if (want_hdr) hdr_why = NULL;
+    hdr_test = !sc_hdr && getenv("MHGU_HDR_TEST") != NULL;
     for (uint32_t i = 0; i < g_vk.sc_count; i++) {
         vkDestroyFramebuffer(g_vk.dev, sc_fb[i], NULL);
         vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
@@ -1298,8 +1528,8 @@ static void create_swapchain(void) {
                                       .pAttachments = &g_vk.sc_views[i], .width = phys.width, .height = phys.height, .layers = 1};
         VK_CHECK(vkCreateFramebuffer(g_vk.dev, &fi, NULL, &sc_fb[i]));
     }
-    LOG("[vk] swapchain %ux%u, %u images (asked for %u, least %u), format %d%s%s\n", ext.width, ext.height, g_vk.sc_count, count,
-        caps.minImageCount, sf.format, swapchain_paced ? ", FIFO with presents timed to the display" : "",
+    LOG("[vk] swapchain %ux%u, %u images (asked for %u, least %u), format %d%s%s%s\n", ext.width, ext.height, g_vk.sc_count, count,
+        caps.minImageCount, sf.format, sc_hdr ? ", HDR10" : "", swapchain_paced ? ", FIFO with presents timed to the display" : "",
         sc_turn == 1 ? ", drawn turned 90 degrees for the panel" : sc_turn == 3 ? ", drawn turned 270 degrees for the panel" : "");
 #ifdef __ANDROID__
     vk_pacing_swapchain();  // (the display's period, the cadence anew)
@@ -1429,6 +1659,7 @@ static bool frame_begin(void) {
                                 .framebuffer = sc_fb[cur_frame.image], .renderArea = {{0, 0}, sc_phys},
                                 .clearValueCount = 1, .pClearValues = &black};
     vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    vk_lost_window_pass(sc_phys.width, sc_phys.height, g_vk.sc_format);  // (the device-lost report names it)
     VkViewport vp = {0, 0, (float)sc_phys.width, (float)sc_phys.height, 0, 1};
     VkRect2D sc = {{0, 0}, sc_phys};
     vkCmdSetViewport(cb, 0, 1, &vp);
@@ -1438,7 +1669,33 @@ static bool frame_begin(void) {
 }
 
 // A screenshot being written: the window image's pixels (B8G8R8A8 or R8G8B8A8), made RGBA and saved as PNG.
-typedef struct { char path[300]; uint8_t *px; uint32_t w, h; bool bgr; int turn; } ShotJob;
+typedef struct { char path[300]; uint8_t *px; uint32_t w, h; bool bgr; int turn; int hdr; float paper; } ShotJob;
+// (hdr: 1 A2B10G10R10, 2 A2R10G10B10, with ST 2084) a pixel of an HDR10 window image as SDR RGBA8: PQ decoded, BT.2020
+// to BT.709, divided by the paper white, clipped, and the SDR gamma (2.2)
+static void shot_from_hdr(ShotJob *j) {
+    uint64_t n = (uint64_t)j->w * j->h;
+    uint32_t *px = (uint32_t *)j->px;
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t v = px[i];
+        float c[3] = {(v & 1023) / 1023.0f, ((v >> 10) & 1023) / 1023.0f, ((v >> 20) & 1023) / 1023.0f}, l[3];
+        if (j->hdr == 2) { float t = c[0]; c[0] = c[2]; c[2] = t; }
+        for (int k = 0; k < 3; k++) {
+            float e = powf(c[k], 1 / 78.84375f), num = e - 0.8359375f;
+            l[k] = powf((num > 0 ? num : 0) / (18.8515625f - 18.6875f * e), 1 / 0.1593017578125f) / j->paper;
+        }
+        float r = 1.6604910f * l[0] - 0.5876411f * l[1] - 0.0728499f * l[2];
+        float g = -0.1245505f * l[0] + 1.1328999f * l[1] - 0.0083494f * l[2];
+        float b = -0.0181508f * l[0] - 0.1005789f * l[1] + 1.1187297f * l[2];
+        float o[3] = {r, g, b};
+        uint32_t out = 0xFF000000u;
+        for (int k = 0; k < 3; k++) {
+            float x = o[k] < 0 ? 0 : o[k] > 1 ? 1 : o[k];
+            out |= (uint32_t)(powf(x, 1 / 2.2f) * 255 + 0.5f) << (8 * k);
+        }
+        px[i] = out;
+    }
+    j->bgr = false;
+}
 static void *shot_thread(void *arg) {
     ShotJob *j = arg;
     if (j->px && j->turn) {  // (drawn turned for the panel: the window's w x h from the image's h x w, MHGU_PERF_PREROTATE)
@@ -1449,6 +1706,7 @@ static void *shot_thread(void *arg) {
         free(j->px);
         j->px = (uint8_t *)dst;
     }
+    if (j->px && j->hdr) shot_from_hdr(j);
     if (j->px) {
         uint64_t n = (uint64_t)j->w * j->h;
         for (uint64_t i = 0; j->bgr && i < n; i++) { uint8_t t = j->px[i * 4]; j->px[i * 4] = j->px[i * 4 + 2]; j->px[i * 4 + 2] = t; }
@@ -1527,6 +1785,8 @@ static void frame_end(const char *shot_path, bool new_frame) {
         if (!j) { LOG("[vk] saving %s failed: out of memory\n", shot_path); return; }
         j->w = g_vk.sc_extent.width, j->h = g_vk.sc_extent.height, j->turn = sc_turn;
         j->bgr = g_vk.sc_format == VK_FORMAT_B8G8R8A8_UNORM || g_vk.sc_format == VK_FORMAT_B8G8R8A8_SRGB;
+        j->hdr = !sc_hdr ? 0 : g_vk.sc_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? 2 : 1;
+        j->paper = sc_hdr ? overlay_hdr_paper() : 0;
         j->px = malloc((size_t)j->w * j->h * 4);
         snprintf(j->path, sizeof j->path, "%s", shot_path);
         pthread_t th;
@@ -1568,6 +1828,7 @@ static bool shot_frame(uint64_t f) {
     return false;
 }
 
+
 void backend_present(NvnTexture *t) {
     extern void vi_frame_presented(void);
     vi_frame_presented();  // (the frame rate target back in place; MHGU_STEPLOG's count: runtime/hle/vi.c)
@@ -1575,6 +1836,7 @@ void backend_present(NvnTexture *t) {
     extern void vk_color_fill_flush(TexBackend *b);
     vk_color_fill_flush(NULL);  // (MHGU_PERF_HUDSTART_FUSE, MHGU_PERF_FXAA_COPYDRAW: a picture still to be drawn, now)
     if (g_fsr_on) t = vk_fsr_present(t);  // FSR: its output-size picture with the HUD (fsr.c)
+    else vk_ps1_present(t);               // (the PS1 filter's 15-bit colour without FSR: ps1.c)
     g_last_picture = t;
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
@@ -1594,7 +1856,7 @@ void backend_present(NvnTexture *t) {
         if (vh > wh) vh = wh, vw = wh * a;
         vk_present_draw(vk_cmd(), b, (float)((ww - vw) / 2), (float)((wh - vh) / 2), (float)vw, (float)vh);
         OverlayTarget ot = {g_vk.inst, g_vk.phys, g_vk.dev, g_vk.qfam, g_vk.queue, g_vk.pcache, sc_pass,
-                            g_vk.sc_extent.width, g_vk.sc_extent.height, sc_turn};
+                            g_vk.sc_extent.width, g_vk.sc_extent.height, sc_turn, overlay_hdr_paper()};
         overlay_draw(vk_cmd(), &ot);  // (Forge plugins' ImGui overlay, over the game: runtime/overlay.cpp)
         char path[300];
         extern char g_shot_request[256];  // (runtime/host_input.c: MHGU_CONTROL "shot <name>")
@@ -1683,7 +1945,7 @@ bool vk_present_again(void) {
         void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh);  // (exec.c)
         vk_present_draw(vk_cmd(), b, (float)((ww - vw) / 2), (float)((wh - vh) / 2), (float)vw, (float)vh);
         OverlayTarget ot = {g_vk.inst, g_vk.phys, g_vk.dev, g_vk.qfam, g_vk.queue, g_vk.pcache, sc_pass,
-                            g_vk.sc_extent.width, g_vk.sc_extent.height, sc_turn};
+                            g_vk.sc_extent.width, g_vk.sc_extent.height, sc_turn, overlay_hdr_paper()};
         overlay_draw(vk_cmd(), &ot);
         frame_end(NULL, false);
     } else {
