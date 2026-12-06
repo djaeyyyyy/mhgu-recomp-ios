@@ -15,6 +15,7 @@
 #include "gamefolder.h"
 #include "gamelib.h"
 #include "hle.h"
+#include "hle/flexcancel.h"
 #include "hle/itembar.h"
 #include "hle/mousemenu.h"
 #include "hle/mousecam.h"
@@ -23,6 +24,7 @@
 #include "app_actions.h"
 #include "net/discord.h"
 #include "savefolder.h"
+#include "weapon_tree.h"
 #include "cache_clear.h"
 #ifdef __APPLE__
 void plat_show_missing_files_screen(const char *main_path, const char *doc_path);
@@ -88,6 +90,8 @@ static void boot(const char *root) {
     forge_init();  // (Forge plugins in the mods: runtime/forge.c)
     hpscale_init();  // (large monster HP by the number of hunters: runtime/hle/hpscale.c)
     villagehub_init();  // (Village quests at the Hub / Pub counter: runtime/hle/villagehub.c)
+    gather_init();
+    flexcancel_init();
     rewards_init();  // ([Quest Rewards] SendAllRewards: every reward to the item box at once: runtime/hle/rewards.c)
     mashrate_init();  // (mashing out of a stun at high frame rates: runtime/hle/mashrate.c)
     grass_init();  // ([Performance] Grass: the game's grass unit left out while Off: runtime/hle/grass.c)
@@ -100,7 +104,8 @@ static void boot(const char *root) {
     camjit_init();  // (FSR: the main camera and its jitter: runtime/hle/camera_jitter.c)
     mousecam_init();  // (mouse look on the hunt camera's angles: runtime/hle/mousecam.c)
     itembar_init();  // (the mouse wheel on the item bar: runtime/hle/itembar.c)
-    mousemenu_init();  // (the mouse in the game's menus, a desktop's: runtime/hle/mousemenu.c)
+    mousemenu_init();
+    weapontree_init();  // (the mouse in the game's menus, a desktop's: runtime/hle/mousemenu.c)
     emtrace_init();  // (debug, MHGU_EMTRACE: runtime/hle/emtrace.c)
     kotrace_init();  // (debug, MHGU_KOTRACE: runtime/hle/kotrace.c)
     cheats_init();  // (cheat codes from cheats/: runtime/cheats.c)

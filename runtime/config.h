@@ -18,14 +18,16 @@ enum { FXAA_ORIGINAL, FXAA_311 };  // [Anti-aliasing] FXAAMode (runtime/nvn/vulk
 // [Keybinds]: the keyboard and mouse controls (runtime/host_input.c), in the file's order. Each takes up to two keys
 // or mouse buttons: an SDL scancode, KEY_MOUSE + SDL_BUTTON_*, or the wheel's KEY_WHEEL_UP / KEY_WHEEL_DOWN (0: none).
 // BIND_CAM_* tilt the right stick all the way. BIND_ITEM_LEFT / RIGHT turn the item bar directly (runtime/hle/itembar.c),
-// not a Switch button. BIND_COMBO1.. press a combined button's buttons ([Touch] Combo1.., TOUCH_COMBOS of them).
+// not a Switch button. BIND_COMBO1.. press a combined button's buttons (the layout profile in use's, TOUCH_COMBOS of them).
 enum {
     BIND_MOVE_UP, BIND_MOVE_DOWN, BIND_MOVE_LEFT, BIND_MOVE_RIGHT, BIND_WALK,
     BIND_CAM_UP, BIND_CAM_DOWN, BIND_CAM_LEFT, BIND_CAM_RIGHT,
     BIND_A, BIND_B, BIND_X, BIND_Y, BIND_L, BIND_R, BIND_ZL, BIND_ZR, BIND_PLUS, BIND_MINUS,
     BIND_DPAD_UP, BIND_DPAD_DOWN, BIND_DPAD_LEFT, BIND_DPAD_RIGHT, BIND_LSTICK, BIND_RSTICK,
     BIND_ITEM_LEFT, BIND_ITEM_RIGHT,
-    BIND_COMBO1, BIND_COMBO2, BIND_COMBO3, BIND_COMBO4, BIND_COMBO5, BIND_COMBO6, BINDS
+    BIND_COMBO1, BIND_COMBO2, BIND_COMBO3, BIND_COMBO4, BIND_COMBO5, BIND_COMBO6,
+    BIND_COMBO7, BIND_COMBO8, BIND_COMBO9, BIND_COMBO10, BIND_COMBO11, BIND_COMBO12, BIND_COMBO13, BIND_COMBO14, BIND_COMBO15,
+    BINDS
 };
 #define BIND_KEYS 2
 #define KEY_MOUSE 0x1000
@@ -45,18 +47,34 @@ enum {
 // button of the game's, runtime/touch.cpp C_LOCKON); FloatingStick (the stick comes to where the thumb lands near it). And
 // three of the menus' and a controller's ways: ShowMenuLR (the menu pad's L and R tabs), DpadInMenus (the hunt's D-pad
 // stays in the game's menus, beside the menu pad) and ArtsWithController (a tap on a Hunter Art's panel performs it while
-// a controller hides the touch controls)
+// a controller hides the touch controls). HoldToHide (1.0.1): a long press where no control is hides the touch controls,
+// and another shows them again; SlideBoth (1.0.1): a thumb slid from a button onto another keeps both pressed
+// (runtime/touch.cpp slide_to); CameraRightHalf (1.0.2, off): a drag turns the camera only on the screen's right half
 enum { TB_ATTACKS, TB_DODGE, TB_GUARD, TB_SHEATHE, TB_PLUS, TB_MINUS, TB_DPAD, TB_L, TB_ZL, TB_ZR, TB_L3, TB_R3, TB_STICK,
        TB_RANGED, TB_FIRE, TB_SECOND, TB_AIM, TB_RSPECIAL, TB_AMMO, TB_ITEM_ARROWS, TB_MENU_ZL, TB_MENU_ZR, TB_MENU_PAD,
-       TB_STICK_RUN, TB_GUARD_SLIDE, TB_LOCKON, TB_FLOAT_STICK, TB_MENU_LR, TB_DPAD_MENUS, TB_ARTS_PAD, TB_COUNT };
+       TB_STICK_RUN, TB_GUARD_SLIDE, TB_LOCKON, TB_FLOAT_STICK, TB_MENU_LR, TB_DPAD_MENUS, TB_ARTS_PAD, TB_HOLD_HIDE,
+       TB_SLIDE_BOTH, TB_CAM_RIGHT, TB_MAP_BUTTON, TB_WEAPON_TREE, TB_COUNT };
+// (1.0.2) ShowMapButton: the port's button that shows and hides the minimap (runtime/touch.cpp C_MAPTOG), on by default
 // (the item bar's arrows on by default, as in the MH4U port; the Lock-on button too; the floating stick off; the menu
 // pad's L and R and the Hunter Arts' taps with a controller as up to 0.1.9.3, the D-pad in menus off: the menu pad takes
-// its place, as then)
-#define TOUCH_SHOW_DEFAULT {1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 1}
-#define TOUCH_COMBOS 6
-// a controller's buttons a combined button can be on (the less used ones)
+// its place, as then; the long press that hides the controls on, and a slide between buttons keeping both; the weapon
+// tree's button on: it shows only in the Smithy, 1.0.2)
+#define TOUCH_SHOW_DEFAULT {1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 1}
+#define COLOUR_PRESETS 3  // [Colour] Preset1..3 (1.0.2)
+// The combined buttons: 15 from 1.0.2 (S2), each layout profile with its own (runtime/touch.cpp: combo <n> <buttons> in
+// its file). [Touch] Combo1..6, 1.0.1.1's six for every layout, are what a profile from before (no such lines) takes; each
+// one's controller button and key stay settings of their own (Combo<n>Pad, [Keybinds] Combo<n>Key: the n-th of the
+// profile in use)
+#define TOUCH_COMBOS 15
+#define INI_COMBOS 6
+// a controller's button a combined button can be on ([Touch] Combo<n>Pad, runtime/host_input.c): up to 1.0.1.1 the less
+// used ones; from 1.0.2 (S1) any of them, the face buttons by their place (A on the right, as on the Switch, whatever
+// [Controls] FaceButtons says) and ZL and ZR (axes: pressed past half); and a button the controller's map doesn't name, by
+// its number (PADB_RAW0 + n, "Raw<n>" in the file: an 8BitDo's paddles on Android, T32), which the settings' Press a
+// controller button takes. The values up to PADB_TOUCHPAD are 1.0.1.1's, in its order
 enum { PADB_NONE, PADB_L3, PADB_R3, PADB_MINUS, PADB_GUIDE, PADB_MISC, PADB_PADDLE1, PADB_PADDLE2, PADB_PADDLE3, PADB_PADDLE4,
-       PADB_TOUCHPAD, PADB_COUNT };
+       PADB_TOUCHPAD, PADB_A, PADB_B, PADB_X, PADB_Y, PADB_L, PADB_R, PADB_ZL, PADB_ZR, PADB_PLUS, PADB_UP, PADB_DOWN,
+       PADB_LEFT, PADB_RIGHT, PADB_NAMED, PADB_RAW0 = PADB_NAMED, PADB_RAWS = 64, PADB_COUNT = PADB_RAW0 + PADB_RAWS };
 typedef struct {
     float scale[4];  // by the number of hunters (index: hunters - 1)
     float village;   // Village quests posted in the Hub / Pub: this first, then scale ([Village Quests] HubHP)
@@ -95,6 +113,7 @@ typedef struct {
     int fsr;                  // [Upscaler] FSR 3.1: 1 on (runtime/nvn/vulkan/fsr.c), 0 off
     int fsr_quality;          // FSR_*: the render scale
     float fsr_sharpness;      // FSR's RCAS sharpening, 0..1
+    float fsr1_sharpness;     // [Display] FSR1Sharpness (1.0.2): UpscaleFilter FSR1's RCAS, 0..1 as FSR's (2 - 2x stops)
     int fsr_objmotion;        // FSR: motion vectors of moving objects (characters, monsters): 1 on, 0 camera only
     float fsr_reactive;       // FSR: reactive mask strength on the game's moving-object mask, 0 (off) .. 1
     int fsr_animsurf;         // FSR: surfaces animated through their texture (banners, water): 1 detected, 0 off
@@ -127,7 +146,8 @@ typedef struct {
                               // a desktop: 0 off, 1 (On, the menu's Basic) with the GPU's temperature, 2 (Full) also
                               // the GPU's and the CPU's lines
     int pause_background;     // [Application] PauseInBackground: the game stops while the app is in the background
-    int low_end;              // [Performance] LowEnd: 0 off, 1 a weak GPU's frame, 2 Toaster (LOW_END_TOASTER: all of it and more)
+    int low_end;              // [Performance] LowEnd: 0 off, 1 a weak GPU's frame, 2 Toaster (LOW_END_TOASTER: all of it and more),
+                              // 3 Brick (LOW_END_BRICK: Toaster's and more still)
     int lock_on;              // [Controls] LockOn: the camera stays on the monster, and with it a bow's or gun's shots (touch.cpp)
     // (every field's default is in config.c's CONFIG_DEFAULT_VALUES, by position: a new field needs one there)
     int shadows;              // [Performance] Shadows: 0 none drawn (nvn/vulkan/exec.c shadow_skipped)
@@ -137,8 +157,9 @@ typedef struct {
     int touch_show[TB_COUNT]; // [Touch] Show*: which of the game's buttons are on the screen in a hunt (runtime/touch.cpp)
     int thanks_shown;         // [Application] ThanksShown: the thank-you shown once, after the credits of the first start,
                               // was closed (settings_panel.cpp draw_thanks); from then on only Credits & Licenses shows it
-    char touch_combo[TOUCH_COMBOS][32];  // [Touch] Combo1..: the game's buttons one screen button presses together
-                                         // ("A+X"; config_combo_mask); "" none
+    char touch_combo[INI_COMBOS][32];    // [Touch] Combo1..6: the game's buttons one screen button pressed together up to
+                                         // 1.0.1.1 ("A+X"; config_combo_mask; "" none): a layout profile with no combined
+                                         // buttons of its own takes these (runtime/touch.cpp)
     int touch_combo_pad[TOUCH_COMBOS];   // [Touch] Combo1Pad..: PADB_*, a controller's button that does the same
     char gpu[256];            // [Display] GPU: the Vulkan device's name (nvn/vulkan/device.c pick_device); "Auto" or "" the
                               // best one (MHGU_GPU=<index> overrides)
@@ -176,6 +197,66 @@ typedef struct {
     int xroom_host_port;      // [Multiplayer] RoomHostPort: its UDP port; 0 the rooms' usual 24872
     int send_all_rewards;     // [Quest Rewards] SendAllRewards: choosing Send to the Item Box at a quest's rewards sends
                               // every reward that fits at once (runtime/hle/rewards.c); off, one at a time as the game does
+    int gather_all;           // [Gathering] GatherAll (1.0.1): one gather gives all a gathering point had left, through the
+                              // game's own steps (runtime/hle/gather.c); off, one item a gather as the game does
+    int flex_cancel;          // [Comforts] FlexCancel (1.0.1): the stick, A, B, X or Y ends the flex after a drink or a meal
+                              // (runtime/hle/flexcancel.c); off, the whole flex as the game does
+    int touch_cam_smooth;     // [Touch] CameraSmoothing (1.0.1, gu-native #244): a drag's turn of the camera spread over a
+                              // moment, 0 (off, as before) to 100 (runtime/touch.cpp cam_smooth)
+    int camera_shake;         // [Controls] CameraShake (1.0.1, #244): the hunt camera shakes while the game rumbles, 0 (off)
+                              // to 100 (runtime/hle/mousecam.c shake)
+    // The colour filter and the HDR output (runtime/colour_filter.h; the menu's Graphics & Audio > Colour). Each one's
+    // default is 0 (neutral, off), so none needs a value in CONFIG_DEFAULT_VALUES either
+    int colour_hue;           // [Colour] Hue: degrees, -180..180
+    int colour_temperature;   // [Colour] Temperature: -100..100 (+ warmer)
+    int colour_tint;          // [Colour] Tint: -100..100 (+ magenta, - green)
+    int colour_brightness;    // [Colour] Brightness: -100..100
+    int colour_contrast;      // [Colour] Contrast: -100..100
+    int colour_saturation;    // [Colour] Saturation: -100..100
+    int colour_gamma;         // [Colour] Gamma: -100..100 (+ brighter mid-tones)
+    char colour_preset[COLOUR_PRESETS][48];  // [Colour] Preset1..3 (1.0.2, 4U#68): the seven above kept to come back
+                              // to, "hue,temperature,tint,brightness,contrast,saturation,gamma" (colour_filter.h
+                              // colour_preset_parse; the MH4U port's file says the same); "": empty. Not the HDR output
+    int hdr;                  // [Colour] HDR: the window image in HDR10 where the screen and the driver offer it (a start-up
+                              // setting: nvn/vulkan/device.c; falls back to SDR, logged, where they don't)
+    int hdr_brightness;       // [Colour] HDRBrightness: -100..100, the paper white 203 nits times 2^(x/100)
+    int hdr_highlights;       // [Colour] HDRHighlights: -100..100, how far the picture's brightest part goes towards the
+                              // screen's peak (0: half of the way)
+    int frame_gen;            // [Graphics] FrameGen: a made-up picture between each two of the game's, at half the display's
+                              // rate or less (nvn/vulkan/framegen.c); off by default (0: nothing in CONFIG_DEFAULT_VALUES)
+    int full_textures;        // [Graphics] FullTextures (1.0.2, GU#259): the 3D textures keep their largest levels on a
+                              // device with little memory (nvn/vulkan/textures.c low_memory_textures); Low-end mode still
+                              // leaves its own out. Off by default (0), at the player's own risk; a start-up setting
+    int upscale_sharp;        // [Display] UpscaleFilter (1.0.1, gu-native #247): a 3D picture smaller than the screen scaled
+                              // up by its nearest pixels (Sharp, 1) instead of linearly (Smooth, 0: the default, as before);
+                              // FSR off only (nvn/vulkan/fsr.c scale_to_stand, exec.c vk_present_draw). 1.0.2: or by
+                              // FSR 1 (UPSCALE_FSR1: EASU + RCAS, nvn/vulkan/exec.c vk_fsr1_scale), under the HUD only
+    // The hunting aids (1.0.1, the owner's; runtime/hunt_aids.h, hle/huntaids.c, hunt_overlay.cpp; Graphics & Audio >
+    // Screen and HUD), each off by default (0: nothing in CONFIG_DEFAULT_VALUES)
+    int monsters_on_map;      // [Hunting Aids] MonstersOnMap: the large monsters on the game's maps from a quest's start, as
+                              // if marked (in quests hunted alone)
+    int damage_numbers;       // [Hunting Aids] DamageNumbers: each hit's damage as a number over the monster
+    int number_size;          // [Hunting Aids] DamageNumberSize: 0 Medium (the default), 1 Small, 2 Large
+    int number_colour;        // [Hunting Aids] DamageNumberColour: 0 White, 1 Yellow, 2 Red, 3 Light blue, 4 Green, 5 By
+                              // hit (1.0.2: weak point, critical, element, fixed damage: runtime/hunt_overlay.cpp)
+    int number_style;         // [Hunting Aids] DamageNumberStyle (1.0.2): 0 Classic (the default), 1 Outlined, 2 Compact,
+                              // 3 Burst
+    int monster_bars;         // [Hunting Aids] MonsterHealthBars: a health bar a large monster at the top in a quest
+    int text_outline;         // [Graphics] TextOutline (1.0.2, GU#243): a dark outline round the letters of the dialogue and
+                              // help boxes (the bottom left), the red words most (nvn/vulkan/exec.c text_outline); off (0)
+    int ps1_filter;           // [Graphics] PS1Filter (1.0.1.1, the owner's after a suggestion; off by default, 0: nothing in
+                              // CONFIG_DEFAULT_VALUES; live): the look of the 3D games of the late 90s, style only (no
+                              // setting changes): the 3D world's textures by their nearest texels, a mip level or two
+                              // smaller (nvn/vulkan/textures.c vk_sampler_ps1, exec.c texture_info), the 3D picture in
+                              // 15-bit colour with a 4x4 ordered dither under the HUD (ps1.c, exec.c vk_ps1_dither), and
+                              // over the game's picture, never the overlay, faint scanlines that flicker as an interlaced
+                              // screen's (exec.c vk_present_draw, shaders.c present.color)
+    int rec_audio;            // [Audio] ScreenRecording (1.0.2, Android; off by default, 0: nothing in CONFIG_DEFAULT_VALUES;
+                              // from the next start): the sound without SDL's low-latency mode, whose MMAP path a phone's
+                              // screen recorder doesn't hear (services/audio.c rec_audio_hint)
+    int hud_shrink;           // [Display] HUDSize (1.0.2, the owner's): the HUD's size, 100 - this percent (0: 100 %, the
+                              // default, nothing in CONFIG_DEFAULT_VALUES; 40 at most: 60 %; live): every part of the hunt's
+                              // HUD toward its corner, times its own size (runtime/hud_parts.h hud_global)
 } Config;
 // The crossplay settings as the network threads read them (config_live_crossplay)
 typedef struct {
@@ -197,10 +278,17 @@ void config_combo_text(uint32_t mask, char *out, size_t size);  // and back
 #define LDN_SERVERS {LDN_DEFAULT_SERVER}
 #define RENDER_SCALE_MIN 10  // [Display] RenderScale's least: any percent from it to 100 (the menu's 3D resolution; config.c
                              // keeps the 3D picture 320x180 at least)
+#define RENDER_SCALE_MAX 200  // ...and its most (1.0.2, S11): above 100 the 3D picture, its HUD in it, is drawn bigger than
+                              // the screen and scaled down to it as it is shown (supersampling), at the player's own risk:
+                              // GPU and memory 4 times 100%'s at 200. Never more than RENDER_SIDE_MAX a side (config.c)
+#define RENDER_SIDE_MAX 8192
 #define LOW_END_SCALE 40  // what the menu's Low-end mode sets: RenderScale, FPS
 #define LOW_END_FPS 30
 // [Performance] FPS: the most a phone takes; a desktop also takes more, up to FPS_UNLIMITED ("Unlimited" in the file
-// and the menu: as many frames as the PC draws, the engine's limiter at 1 ms a frame, which no frame here is faster than)
+// and the menu: as many frames as the PC draws, the engine's limiter at 1 ms a frame, which no frame here is faster than).
+// The least, FPS_MIN (1.0.1: 30 before; for the weakest phones, players asked for 20): the engine's frame step is in 60
+// fps frames (runtime/hle/vi.c), 4 of them at 15, which it caps at 16
+#define FPS_MIN 15
 #define FPS_PHONE_MAX 240
 #define FPS_UNLIMITED 1000
 #ifdef __ANDROID__
@@ -210,10 +298,20 @@ void config_combo_text(uint32_t mask, char *out, size_t size);  // and back
 #endif
 #define LOW_END_TOASTER 2   // LowEnd = Toaster: everything for speed and the battery (config.c, textures.c, the menu)
 #define TOASTER_SCALE 25    // what the menu's Toaster sets: RenderScale (and LOW_END_FPS)
-#define TOASTER_HUD_LINES 540  // Toaster: the HUD's picture at most this tall (config.c, fsr.c's output)
-// (a desktop) how tall the menu's Low-end mode and Toaster make the 3D picture, whatever the screen: config_lowend_scale
+#define TOASTER_HUD_LINES 540  // Toaster (and Brick): the HUD's picture at most this tall (config.c, fsr.c's output)
+// LowEnd = Brick (1.0.1.1, the owner's): below Toaster, for the weakest phones: all of Toaster's (each `>= LOW_END_TOASTER`)
+// and a smaller 3D picture, and the 3D world's textures by their nearest texels from mip level PS1_TEX_LEVEL at the
+// largest (less to read from memory: nvn/vulkan/exec.c texture_info), which looks like a game of the late 90s
+#define LOW_END_BRICK 3
+#define BRICK_SCALE 15      // what the menu's Brick sets: RenderScale (and LOW_END_FPS); config.c keeps 320x180 at least
+// (a desktop) how tall the menu's Low-end mode, Toaster and Brick make the 3D picture, whatever the screen:
+// config_lowend_scale
 #define LOW_END_LINES 720
 #define TOASTER_LINES 540
+#define BRICK_LINES 360
+// [Graphics] PS1Filter's and Brick's textures: their nearest texels, from the game's mip level PS1_TEX_LEVEL at the largest
+// (the owner's reference: the suggestion's screenshot)
+#define PS1_TEX_LEVEL 5
 enum { UPDATES_OFF, UPDATES_ON };  // (an older file's Ask and Auto: On; Never: Off)
 enum { THEME_GOLD, THEME_BLUE, THEME_HUNTER };  // [Application] Theme
 enum {
@@ -222,6 +320,7 @@ enum {
     UI_IPAD_4_3, UI_IPAD_MINI, UI_IPAD_AIR, UI_IPAD_PRO_11, UI_IPAD_PRO_11_M4
 };  // Centered HUD widths or landscape device aspect presets
 enum { FSR_UP_3, FSR_UP_4, FSR_UP_XESS };  // [Upscaler] Upscaler (a start-up setting: the device is made for it)
+enum { UPSCALE_SMOOTH, UPSCALE_SHARP, UPSCALE_FSR1 };  // [Display] UpscaleFilter (Config.upscale_sharp)
 enum { FSR_NATIVE, FSR_QUALITY, FSR_BALANCED, FSR_PERFORMANCE, FSR_ULTRA_PERFORMANCE };  // output / render: 1, 1.5, 1.7, 2, 3
 
 extern Config g_config;
@@ -231,6 +330,10 @@ extern float g_fov_scale;          // boot diagnostic value; camera_fovy reads c
 extern uint32_t g_ui_size[2];      // the game's 2D canvas size (tools/gen.py PATCHES: 0xdbcd48, 0xdbcd54)
 extern float g_ui_anchor_aspect;   // the HUD's width / height, 16:9 .. g_render_aspect (nvn/vulkan/exec.c)
 extern uint32_t g_fsr_output[2];   // FSR on: the size it upscales to (what g_render_size would be without it), else 0
+extern const char *g_fsr_unavailable;  // FSR chosen but it can't run on this GPU (nvn/vulkan/device.c, fsr.c): why; NULL
+                                   // otherwise (its quality's 3D size is then scaled up plainly, fsr.c plain_fallback)
+extern int g_scaled_3d;            // FSR off and the 3D picture smaller than at 100% (RenderScale, a smaller RenderResolution):
+                                   // what [Display] UpscaleFilter scales up (config_load)
 extern float g_fsr_lod_bias;       // FSR on: texture LOD bias for the lower render size, log2(render / output); else 0
 extern const char *g_fsr4_fallback;  // Upscaler = FSR4 but FSR 3.1 runs: why, for the settings panel (nvn/vulkan/fsr4.c); else NULL
 extern const char *g_xess_fallback;  // Upscaler = XeSS but FSR 3.1 runs: why, for the settings panel (nvn/vulkan/xess.c); else NULL
@@ -310,9 +413,12 @@ int config_live_gyro_aim(void);           // [Controls] GyroAim
 float config_live_gyro_sensitivity(void); // [Controls] GyroSensitivity
 int config_live_mouse_menus(void);  // [Controls] MouseMenus (a desktop's; 0 on a phone)
 int config_live_touch_show(int button);        // TB_*
-uint32_t config_live_touch_combo(int index);   // its buttons (config_combo_mask)
+uint32_t config_live_touch_combo(int index);   // its buttons (config_combo_mask): [Touch] Combo1..6, INI_COMBOS (the
+                                               // profile in use's: touch.h touch_combo_live)
 int config_live_touch_combo_pad(int index);    // PADB_*
 float config_live_touch_camera(void);
+int config_live_touch_cam_smooth(void);  // [Touch] CameraSmoothing (0..100)
+int config_live_camera_shake(void);      // [Controls] CameraShake (0..100)
 float config_live_touch_opacity(void);
 int config_live_touch_vibration(void);  // [Touch] Vibration
 int config_live_phone_rumble(void);     // [Controls] PhoneRumble
@@ -322,10 +428,36 @@ int config_live_pause_background(void); // [Application] PauseInBackground
 int config_live_pause_menu(void);       // [Application] PauseInMenu
 int config_live_shadows(void);          // [Performance] Shadows
 int config_live_bloom(void);            // [Performance] Bloom
+int config_live_frame_gen(void);        // [Graphics] FrameGen (nvn/vulkan/framegen.c)
+int config_live_upscale_sharp(void);    // [Display] UpscaleFilter: UPSCALE_* (nvn/vulkan/fsr.c, exec.c)
+float config_live_fsr1_sharpness(void); // [Display] FSR1Sharpness (nvn/vulkan/fsr.c)
+void config_upscale_test(int sharp);    // (tests: MHGU_CONTROL "upscale 0|1") as if saved, until the next save
 int config_live_grass(void);            // [Performance] Grass
 int config_live_effects(void);          // [Performance] Effects
 int config_live_reverb(void);           // [Audio] Reverb
 int config_live_send_all_rewards(void); // [Quest Rewards] SendAllRewards (runtime/hle/rewards.c)
+int config_live_gather_all(void);       // [Gathering] GatherAll (runtime/hle/gather.c)
+int config_live_ps1_filter(void);       // [Graphics] PS1Filter (nvn/vulkan/exec.c, ps1.c, fsr.c)
+int config_live_text_outline(void);     // [Graphics] TextOutline (nvn/vulkan/exec.c)
+void config_ps1_test(int on);           // (tests: MHGU_CONTROL "ps1 0|1") as if saved, until the next save
+void config_text_outline_test(int on);  // (tests: MHGU_CONTROL "textoutline 0|1") as if saved, until the next save
+// [Display] HUDSize as runtime/hud_parts.h reads it (hud_shrink: 100 minus the size): the saved one, or while the settings
+// menu is open the row's (config_hud_preview, from the draft every frame the menu is open; NULL as it closes). True when
+// the HUD's size changed with it (the menu then lets the game it holds draw a frame: touch_hud_step)
+int config_live_hud_shrink(void);
+bool config_hud_preview(const Config *draft);
+void config_hud_test(int shrink);       // (tests: MHGU_CONTROL "hudsize <percent>") as if saved, until the next save
+// [Colour] (runtime/colour_filter.h ColourAdjust; the window image's pass, nvn/vulkan/exec.c): the saved values, or while
+// the settings menu is open the ones being adjusted there (config_colour_preview), so the picture shows them at once
+struct ColourAdjust;
+void config_live_colour(struct ColourAdjust *out);
+void config_live_hdr(int *brightness, int *highlights);  // [Colour] HDRBrightness, HDRHighlights (the preview's too)
+// (the settings menu, its thread) the colour being adjusted, from the draft, every frame the menu is open; NULL as it
+// closes: the saved values again (a change not saved goes with the menu)
+void config_colour_preview(const Config *draft);
+// (tests: the control file's "colour", runtime/host_input.c) the seven values in ColourAdjust's order, over the saved ones
+// and the menu's; NULL: none
+void config_colour_test(const int *values);
 void config_live_test(const Config *c);  // (config.c: a test run's overrides of Shadows, Bloom, Grass, FPS; not saved)
 void config_live_ldn(char *server, size_t server_size, char *key, size_t key_size);  // [Multiplayer] Server, Key
 int config_live_online_notice(void);  // [Multiplayer] OnlineNoticeShown

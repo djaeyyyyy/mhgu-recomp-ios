@@ -15,6 +15,7 @@
 #include <SDL3/SDL.h>
 
 #include "config.h"
+#include "colour_filter.h"
 #include "rt.h"
 
 #include "keymap.h"
@@ -52,7 +53,7 @@
     [BIND_DPAD_LEFT] = {SDL_SCANCODE_LEFT}, [BIND_DPAD_RIGHT] = {SDL_SCANCODE_RIGHT},                                 \
     [BIND_LSTICK] = DEFAULT_L3_KEYS, [BIND_RSTICK] = {SDL_SCANCODE_LALT, SDL_SCANCODE_RALT},                          \
     [BIND_ITEM_LEFT] = {KEY_WHEEL_UP}, [BIND_ITEM_RIGHT] = {KEY_WHEEL_DOWN}}
-_Static_assert(BIND_COMBO6 - BIND_COMBO1 + 1 == TOUCH_COMBOS, "a keybind for each combined button");
+_Static_assert(BIND_COMBO15 - BIND_COMBO1 + 1 == TOUCH_COMBOS, "a keybind for each combined button");
 // (the screen's own size, full screen, on a phone and on a PC: the game at the display's resolution, not a smaller
 // picture made bigger)
 #define CONFIG_DEFAULT_SIZE 0, 0
@@ -61,14 +62,15 @@ _Static_assert(BIND_COMBO6 - BIND_COMBO1 + 1 == TOUCH_COMBOS, "a keybind for eac
 #else
 #define CONFIG_DEFAULT_FXAA 1
 #endif
-#define CONFIG_DEFAULT_VALUES DISPLAY_BORDERLESS, CONFIG_DEFAULT_SIZE, 0, 0, 60, 0, 1, 1, CONFIG_DEFAULT_FXAA, FACE_POSITION, 39500, "", 0, 1, 1, {{1, 1, 1, 1}, 2}, 1.0f, 0.0f, 1.0f, UI_CENTER, 1, 100, 0, 0, 100, MENU_CONFIRM_ORIGINAL, 1, 0, FSR_NATIVE, 0.8f, 1, 0.9f, 1, FSR_UP_3, UPDATES_ON, 1, 1.0f, 0, COMBO_LENIENT, "", "", "/", FXAA_ORIGINAL, 0, DEFAULT_BINDS, THEME_HUNTER, 1, 1, 1, TOUCH_AUTO, 1, 1.0f, 0.8f, 100, 1, 1, 0, 1, 0, 1, \
+#define CONFIG_DEFAULT_VALUES DISPLAY_BORDERLESS, CONFIG_DEFAULT_SIZE, 0, 0, 60, 0, 1, 1, CONFIG_DEFAULT_FXAA, FACE_POSITION, 39500, "", 0, 1, 1, {{1, 1, 1, 1}, 2}, 1.0f, 0.0f, 1.0f, UI_CENTER, 1, 100, 0, 0, 100, MENU_CONFIRM_ORIGINAL, 1, 0, FSR_NATIVE, 0.8f, 0.8f, 1, 0.9f, 1, FSR_UP_3, UPDATES_ON, 1, 1.0f, 0, COMBO_LENIENT, "", "", "/", FXAA_ORIGINAL, 0, DEFAULT_BINDS, THEME_HUNTER, 1, 1, 1, TOUCH_AUTO, 1, 1.0f, 0.8f, 100, 1, 1, 0, 1, 0, 1, \
     1, 0, 1, 1, TOUCH_SHOW_DEFAULT, 0, {{0}}, {PADB_NONE}, "Auto", 0, 1, 1, 1, 0, 1, {{0}}, {{0}}, 0, 1.0f, 1
 // (in Config's order, config.h: a new field there needs its value here, in its place - shadows, adreno_fix, bloom, reverb before
 // touch_show: without them the touch buttons' defaults moved two places and most buttons were off; after touch_show the
 // thank-you not shown yet, then the combined buttons, none, gpu, the menu's hint not seen yet, the mouse in the game's
 // menus, the grass, the lock-on's buttons shown, the notice about playing online not shown yet, the pause in the menu, and
 // no hub server or matchmaking key remembered yet; the gyro's aim off, at its usual sensitivity; the effects drawn. The fields
-// after it are zero by default, with no value here: crossplay off, the rewards sent one at a time, as the game does)
+// after it are zero by default, with no value here: crossplay off, the rewards sent one at a time, as the game does, no
+// smoothing of a drag's turn and no camera shake)
 Config g_config = {CONFIG_DEFAULT_VALUES};
 Config config_defaults(void) {
     Config c = {CONFIG_DEFAULT_VALUES};
@@ -83,6 +85,8 @@ float g_fov_scale = 1.0f;
 uint32_t g_ui_size[2] = {1280, 720};
 float g_ui_anchor_aspect = 16.0f / 9.0f;
 uint32_t g_fsr_output[2];
+int g_scaled_3d;
+const char *g_fsr_unavailable;
 float g_fsr_lod_bias;
 const char *g_fsr4_fallback;
 const char *g_xess_fallback;
@@ -106,9 +110,20 @@ static const char DEFAULT_INI[] =
 #ifndef __ANDROID__  // (config_load: below 100, fsr.c's plain scaling with the HUD at the screen's size)
     "; Below 100 the HUD and the text stay sharp: they are drawn at the screen's full resolution over the 3D picture\n"
 #endif
-    "; Between 10 and 100 (any percent; the 3D picture is never smaller than 320x180)\n"
+    "; Between 10 and 200 (any percent; the 3D picture is never smaller than 320x180). Above 100 it is drawn bigger than\n"
+    "; the screen and scaled down to it: smoother edges, for much more GPU and memory; it can lower the FPS, heat the\n"
+    "; device or close the game, at your own risk. FSR and the upscale filter are not used above 100\n"
     "; Default: 100\n"
     "RenderScale = 100\n"
+    "\n"
+    "; How a 3D picture smaller than the screen (RenderScale below 100, a smaller RenderResolution) is scaled up to it:\n"
+    "; Smooth (blended, softer), Sharp (nearest: each of its pixels a sharp block) or FSR1 (AMD FidelityFX Super\n"
+    "; Resolution 1: edges rebuilt and sharpened, the HUD drawn sharp over the 3D picture). Not used with FSR\n"
+    "; Default: Smooth\n"
+    "UpscaleFilter = Smooth\n"
+    "; With UpscaleFilter FSR1: how much it sharpens, between 0.0 and 1.0\n"
+    "; Default: 0.8\n"
+    "FSR1Sharpness = 0.8\n"
     "\n"
     "; Set to 16:9 to preserve the game's native aspect ratio\n"
     "; Default: Auto\n"
@@ -217,14 +232,67 @@ static const char DEFAULT_INI[] =
     "; Default: Off\n"
     "SmoothGradients = Off\n"
     "\n"
+    "; Frame generation: a made-up picture between each two of the game's, so 30 FPS show as 60. Only when the FPS\n"
+    "; limit is half the screen's refresh rate or less, and not in the game's menus. Adds a little input delay, fast\n"
+    "; movement can show artifacts, and it costs GPU time. The HUD is never warped\n"
+    "; Default: Off\n"
+    "FrameGen = Off\n"
+    "\n"
+    "; Full-size textures: on a phone with little memory (under 5 GB) the game's 3D textures leave out their largest\n"
+    "; size (under 3.5 GB, their two largest), so it doesn't run out of memory and close. On: they keep them, sharper up\n"
+    "; close, but the game can close for lack of memory; at your own risk. Low-end mode still makes them smaller. Needs a\n"
+    "; restart\n"
+    "; Default: Off\n"
+    "FullTextures = Off\n"
+    "\n"
+    "; PS1 filter: the look of the 3D games of the late 90s, style only (no other setting changes): the 3D world's\n"
+    "; textures in sharp blocks, the 3D picture at about 240 lines with a TV of then's stronger colours, in 15-bit colour\n"
+    "; with a pattern of dots, wobbly polygons, and scanlines that flicker as on an old TV. The HUD stays readable and this\n"
+    "; port's own controls and menus never change\n"
+    "; Default: Off\n"
+    "PS1Filter = Off\n"
+    "\n"
+    "; Text outline: a dark outline round the letters of the dialogue and help boxes at the bottom left, so their words\n"
+    "; read well over a bright picture (the red ones most). Off: the letters as the game draws them\n"
+    "; Default: Off\n"
+    "TextOutline = Off\n"
+    "\n"
+    "[Colour]\n"
+    "; The colour of the game's picture: the 3D, its HUD and its menus (not the touch controls or this port's menu).\n"
+    "; Every one is 0 by default: the picture exactly as the game draws it\n"
+    "; Hue: the colours turned round, in degrees, between -180 and 180\n"
+    "Hue = 0\n"
+    "; Temperature: warmer (+) or cooler (-); Tint: magenta (+) or green (-); between -100 and 100\n"
+    "Temperature = 0\n"
+    "Tint = 0\n"
+    "; Brightness, Contrast, Saturation (-100: grey) and Gamma (+: brighter mid-tones), between -100 and 100\n"
+    "Brightness = 0\n"
+    "Contrast = 0\n"
+    "Saturation = 0\n"
+    "Gamma = 0\n"
+    "; Presets (the menu's Colour page: Use, Save the current colour here, Clear): the seven above kept to come back to,\n"
+    "; in their order (Hue, Temperature, Tint, Brightness, Contrast, Saturation, Gamma) separated by commas, as in\n"
+    "; 10,-15,0,0,5,-20,0. Empty: nothing kept. Not the HDR output\n"
+    "Preset1 =\n"
+    "Preset2 =\n"
+    "Preset3 =\n"
+    "; HDR output, on a screen that can show it: the game's picture made brighter where it is bright. Needs a restart;\n"
+    "; where the screen or the driver can't, the picture stays as it is and the log says why\n"
+    "; Default: Off\n"
+    "HDR = Off\n"
+    "; With HDR: the picture's white (0: 203 nits; 100 twice as bright, -100 half) and how far its brightest parts go\n"
+    "; towards the screen's peak (-100: not at all, 100: all the way), between -100 and 100\n"
+    "HDRBrightness = 0\n"
+    "HDRHighlights = 0\n"
+    "\n"
     "[Performance]\n"
 #ifdef __ANDROID__
     "; Framerate cap\n"
-    "; Between 30 and 240\n"
+    "; Between 15 and 240\n"
 #else
     "; Framerate cap. Unlimited: as many frames as the PC can draw, with VSync Off (with VSync On, the monitor's\n"
     "; refresh rate is the most)\n"
-    "; Between 30 and 240, or Unlimited (a number up to 1000 is taken too)\n"
+    "; Between 15 and 240, or Unlimited (a number up to 1000 is taken too)\n"
 #endif
     "; Default: 60\n"
     "FPS = 60\n"
@@ -242,15 +310,18 @@ static const char DEFAULT_INI[] =
     "ShaderPrewarm = On\n"
     "\n"
 #ifdef __ANDROID__
-    "; Off, On or Toaster. On, for a weak phone: no bloom or depth of field, cheaper and smaller textures, and the HUD stays\n"
-    "; sharp over a smaller 3D picture. Toaster: all of that and more, for speed and the battery before looks: the HUD at\n"
-    "; most 540 lines tall and lighter textures still. It does not change the resolution, the frame rate, Shadows, Grass,\n"
-    "; Bloom or Reverb by itself: the menu's switch does that\n"
+    "; Off, On, Toaster or Brick. On, for a weak phone: no bloom or depth of field, cheaper and smaller textures, and the HUD\n"
+    "; stays sharp over a smaller 3D picture. Toaster: all of that and more, for speed and the battery before looks: the HUD\n"
+    "; at most 540 lines tall and lighter textures still. Brick, for the weakest phones: all of Toaster's, and the 3D\n"
+    "; world's textures in big sharp blocks (less to read from memory), a retro look. It does not change the resolution,\n"
+    "; the frame rate, Shadows, Grass, Bloom or Reverb by itself: the menu's switch does that\n"
 #else  // (a PC's GPU takes the game's BC textures as they are: textures.c makes smaller only those it decodes, a Mali's)
-    "; Off, On or Toaster, for a weak GPU such as integrated graphics. On: no MSAA or FSR (FXAA, texture filtering and\n"
-    "; the rest stay as set). Toaster, for the weakest: no FXAA either, and cheaper texture filtering. The menu's switch\n"
-    "; also sets RenderScale for a 3D picture about 720 lines tall at the Resolution of the moment (Toaster: 540) and\n"
-    "; Bloom off, and with Toaster 30 FPS and Shadows off; written here by hand, it changes none of those\n"
+    "; Off, On, Toaster or Brick, for a weak GPU such as integrated graphics. On: no MSAA or FSR (FXAA, texture filtering\n"
+    "; and the rest stay as set). Toaster, for the weakest: no FXAA either, and cheaper texture filtering. Brick: all of\n"
+    "; Toaster's, and the 3D world's textures in big sharp blocks (less to read from memory), a retro look. The menu's\n"
+    "; switch also sets RenderScale for a 3D picture about 720 lines tall at the Resolution of the moment (Toaster: 540,\n"
+    "; Brick: 360) and Bloom off, and with Toaster or Brick 30 FPS and Shadows off; written here by hand, it changes none\n"
+    "; of those\n"
 #endif
     "; Default: Off\n"
     "LowEnd = Off\n"
@@ -259,12 +330,10 @@ static const char DEFAULT_INI[] =
     "; Default: On\n"
     "Shadows = On\n"
     "\n"
-#ifndef MHGU_IOS
     "; The glow around lights and the blur of what is far away (bloom and depth of field). Off: faster on a weak GPU\n"
     "; Default: On\n"
     "Bloom = On\n"
     "\n"
-#endif
     "; The grass fields of the maps, as the tall grass of the Marshland's area 8 (the plants that are part of a map's\n"
     "; ground stay). Off: faster where there is a lot of it on a weak GPU\n"
     "; Default: On\n"
@@ -298,7 +367,7 @@ static const char DEFAULT_INI[] =
     "; Default: Position\n"
     "FaceButtons = Position\n"
     "\n"
-    "; Confirm button in the recomp settings menu. The game's own menus are unchanged.\n"
+    "; Confirm button in the settings menu (F1, or Minus + Plus on a controller). The game's own menus are unchanged.\n"
     "; Original, South (bottom button), East (right button)\n"
     "; Default: Original\n"
     "MenuConfirm = Original\n"
@@ -322,6 +391,12 @@ static const char DEFAULT_INI[] =
     "; The game's rumble also on the phone's own vibrator (with or without a controller)\n"
     "; Default: On\n"
     "PhoneRumble = On\n"
+    "\n"
+    "; The hunt camera shakes while the game rumbles (a roar, a heavy blow, a monster landing), as strongly as the\n"
+    "; rumble times this. 0: off, the camera as the game moves it\n"
+    "; Between 0 and 100\n"
+    "; Default: 0\n"
+    "CameraShake = 0\n"
     "\n"
     "; The lock-on, as in the newer games: the camera keeps turning to the monster the game's Target Cam has chosen (or\n"
     "; the nearest), and a bow's or a bowgun's shot from a normal stance goes to it (the player's own aim, crouching fire\n"
@@ -395,15 +470,33 @@ static const char DEFAULT_INI[] =
     "; Default: Off\n"
     "GuardSlide = Off\n"
     "\n"
+    "; On: a thumb that slides from one button onto another keeps both pressed, as two fingers would: Guard onto the\n"
+    "; attacks or Evade, Evade onto an attack, one attack onto the other, any of A, B, X, Y and the shoulder buttons onto\n"
+    "; another, the combined buttons too; slid back onto the button it started on, that one alone again. Never in the\n"
+    "; game's menus. Off: the slides of 1.0 (a thumb from Guard or Evade slid onto the attacks becomes that attack)\n"
+    "; Default: On\n"
+    "SlideBoth = On\n"
+    "\n"
     "; The Lock-on button: a tap turns the lock-on on or off (Controls' LockOn), and the target button (ZL) moves it to\n"
     "; another monster. It is the port's own, not one of the game's buttons\n"
     "; Default: On\n"
     "ShowLockOn = On\n"
     "\n"
+    "; The weapon tree's button, in the Smithy while it shows a weapon: a tap opens that weapon's tree (what you have, the\n"
+    "; weapons before it, the next ones as ?). The right stick's click opens it too. It is the port's own, not one of the\n"
+    "; game's buttons\n"
+    "; Default: On\n"
+    "ShowWeaponTree = On\n"
+    "\n"
     "; On: the movement stick comes to where your thumb lands near it, and goes back to its place when you lift it. Off:\n"
     "; it stays where it is\n"
     "; Default: Off\n"
     "FloatingStick = Off\n"
+    "\n"
+    "; On: a long press (about 0.75 seconds, the finger still) where no control is hides the touch controls, to watch a\n"
+    "; cutscene or the scenery; another long press anywhere shows them again. A drag turns the camera as always\n"
+    "; Default: On\n"
+    "HoldToHide = On\n"
     "\n"
     "; L and the target button (ZL) were turned on once for the lock-on (up to 0.1.9.2 a long press on L turned it on and\n"
     "; off; the target button moves it to another monster). Written by the app; Off, a file of an older version (where\n"
@@ -414,7 +507,8 @@ static const char DEFAULT_INI[] =
     "; While a menu of the game's is open, a small pad shows that moves its cursor, with the page buttons above it (L and R,\n"
     "; or ZL and ZR if the game's options turn pages with them). The movement stick keeps walking and the other buttons stay\n"
     "; where they are; where the hunter can't walk (a town's item box, a shop) it moves the cursor too. If the pad covers a\n"
-    "; combined button, move it with Customize controls and HUD.\n"
+    "; combined button, move it with Customize controls and HUD. Off: no pad in the menus; a drag on the screen moves their\n"
+    "; cursor, and the movement stick where the hunter doesn't walk (a shop, the item box; in a hunt it walks).\n"
     "; Default: On\n"
     "ShowMenuPad = On\n"
     "\n"
@@ -462,9 +556,15 @@ static const char DEFAULT_INI[] =
     "Combo6Pad = None\n"
     "\n"
     "; How far a drag turns the camera (1: about 90 degrees for a drag the screen's height)\n"
-    "; Between 1 and 10\n"
+    "; Between 0.2 and 5\n"
     "; Default: 1.0\n"
     "CameraSpeed = 1.0\n"
+    "\n"
+    "; A drag's turn of the camera spread over a moment, smoother and a little behind the finger: 0 off (the camera\n"
+    "; follows the finger at once), 100 the smoothest. The whole turn always comes\n"
+    "; Between 0 and 100\n"
+    "; Default: 0\n"
+    "CameraSmoothing = 0\n"
     "\n"
     "; How solid the controls are drawn\n"
     "; Between 0.2 and 1\n"
@@ -618,12 +718,54 @@ static const char DEFAULT_INI[] =
     "; Default: 2.0\n"
     "HubHP = 2.0\n"
     "\n"
+    "[Comforts]\n"
+    "; After a drink or a meal (a potion, a steak...), pushing the stick or pressing A, B, X or Y ends the flex at once,\n"
+    "; as in the newer games, and does what it does when standing: walk, roll, draw, use an item. What was drunk or eaten\n"
+    "; still works; standing still, the flex plays whole. Off: the whole flex, as the game does\n"
+    "; Default: Off\n"
+    "FlexCancel = Off\n"
+    "\n"
     "[Quest Rewards]\n"
     "; At the end of a quest, choosing Send to the Item Box in the Quest Rewards menu sends every reward at once, through\n"
     "; the game's own steps for each one (what doesn't fit in the box stays in the list, to take or sell). Off: one at a\n"
     "; time, with A on each, as the game does. Alfonso's idea\n"
     "; Default: Off\n"
     "SendAllRewards = Off\n"
+    "\n"
+    "[Gathering]\n"
+    "; One gather at a gathering point (herbs, mushrooms, honey, bugs, bones, ore...) or one carve gives everything it had\n"
+    "; left at once, through the game's own steps for each one: the gathering and carving skills, the pickaxes and bug nets\n"
+    "; that can break. It stops when the pouch is full (the rest stays). Off: one item a gather or carve, as the game does\n"
+    "; Default: Off\n"
+    "GatherAll = Off\n"
+    "\n"
+    "[Hunting Aids]\n"
+    "; In a quest you hunt alone, the large monsters show on the game's maps from the start, as if they were marked\n"
+    "; Default: Off\n"
+    "MonstersOnMap = Off\n"
+    "\n"
+    "; Each hit on a large monster shows its damage as a number over the monster, which rises and fades in a second\n"
+    "; Default: Off\n"
+    "DamageNumbers = Off\n"
+    "\n"
+    "; How big the damage numbers are: Small, Medium or Large (4, 7.5 or 10 % of the screen's height)\n"
+    "; Default: Medium\n"
+    "DamageNumberSize = Medium\n"
+    "\n"
+    "; The damage numbers' colour, always with a dark outline: White, Yellow, Red, LightBlue, Green or ByHit (each hit's\n"
+    "; own: a weak point orange, a hard part grey, fixed damage blue-green, a critical hit's red mark, the element's own\n"
+    "; smaller number)\n"
+    "; Default: White\n"
+    "DamageNumberColour = White\n"
+    "\n"
+    "; How the damage numbers look: Classic, Outlined, Compact or Burst (a run of hits on one monster adds up in one\n"
+    "; number)\n"
+    "; Default: Classic\n"
+    "DamageNumberStyle = Classic\n"
+    "\n"
+    "; In a quest, a thin bar at the top of the screen for each large monster, with its name and its health\n"
+    "; Default: Off\n"
+    "MonsterHealthBars = Off\n"
     "\n"
     "[Discord]\n"
     "; Show what you're doing in the game on your Discord profile (Discord must be running on this computer):\n"
@@ -659,6 +801,13 @@ static const char DEFAULT_INI[] =
     "; Default: On\n"
     "Reverb = On\n"
     "\n"
+#ifdef __ANDROID__
+    "; The phone's screen recorder records the game's sound too: the sound goes through the phone's usual path instead of\n"
+    "; its fastest one, so it may come a little later. From the next start\n"
+    "; Default: Off\n"
+    "ScreenRecording = Off\n"
+    "\n"
+#endif
     "[Application]\n"
     "; The game stops while the app is in the background (a phone: another app or the home screen; a PC: its window\n"
     "; minimized), so it uses no battery there; it goes on where it was when you come back\n"
@@ -675,7 +824,7 @@ static const char DEFAULT_INI[] =
     "; Default: On\n"
     "ConfirmExit = On\n"
     "\n"
-    "; Language of the settings menu (F1, or L3 + R3 on a controller)\n"
+    "; Language of the settings menu (F1, or Minus + Plus on a controller)\n"
     "; English, Spanish\n"
     "; Default: English\n"
     "Language = English\n"
@@ -707,7 +856,7 @@ static const char DEFAULT_INI[] =
     "Updates = On\n"
 #ifndef __ANDROID__  // (runtime/overlay.cpp menu_hint; settings_panel.cpp turns it On)
     "\n"
-    "; The notice at the start that says F1 (or L3 + R3 on a controller) opens the settings menu shows until the menu\n"
+    "; The notice at the start that says F1 (or Minus + Plus on a controller) opens the settings menu shows until the menu\n"
     "; has been opened once, which turns this On\n"
     "; Default: Off\n"
     "MenuHintSeen = Off\n"
@@ -728,7 +877,7 @@ static void squash(char *s) {
 }
 
 // A number's value: lower case and spaces removed, its '-' kept ("-15" stays -15; squash made it 15, so every negative
-// value came back positive at the next start: 1.0.2, GU#268)
+// [Colour] value came back positive at the next start: 1.0.2, GU#268)
 static void squash_number(char *s) {
     char *d = s;
     for (; *s; s++) if (!isspace((unsigned char)*s) && *s != '_') *d++ = (char)tolower((unsigned char)*s);
@@ -835,6 +984,7 @@ static bool parse_aspect(const char *v, float *out) {
 #define ERR_UPDATES "Invalid update setting."
 #define ERR_DRAW "Draw distance must be 0-10 (0: no limit)."
 #define ERR_KEYS "Invalid keybind."
+#define ERR_COLOUR "Colour values must be -100 to 100 (Hue -180 to 180)."
 #define F(x) offsetof(Config, x)
 #define ON_OFF(section, key, field, restart) {section, key, SET_BOOL, F(field), 0, 0, 0, NULL, NULL, restart, ERR_TOGGLE}
 #define KEYS(key, bind) {"Keybinds", key, SET_KEYS, F(binds[bind]), 0, 0, 0, NULL, NULL, false, ERR_KEYS}
@@ -842,20 +992,27 @@ static const int anchor_values[] = {
     UI_CENTER, UI_21_9, UI_32_9, UI_EDGES, UI_IPHONE_CLASSIC, UI_IPHONE_16_9, UI_IPHONE_TALL,
     UI_IPHONE_DUO_OUTER, UI_IPHONE_DUO_INNER, UI_IPAD_4_3, UI_IPAD_MINI, UI_IPAD_AIR, UI_IPAD_PRO_11, UI_IPAD_PRO_11_M4
 }, msaa_values[] = {1, 2, 4, 8};
+static const int number_size_values[] = {1, 0, 2};
+static const int hud_shrink_values[] = {0, 5, 10, 15, 20, 25, 30, 35, 40};  // (HUDSize 100 .. 60: the field's 100 - size)  // (Small, Medium, Large: Medium 0, the default of a field left 0)
 const ConfigSetting g_settings[] = {
     {"Display", "Mode", SET_CHOICE, F(display_mode), 0, 0, 0,
      "Windowed|window,Fullscreen|exclusive|exclusivefullscreen,Borderless|borderless*", NULL, true, ERR_SIZE},
     {"Display", "Resolution", SET_SIZE, F(width), F(height), 0, 0, "Desktop|auto", NULL, true, ERR_SIZE},
     {"Display", "RenderResolution", SET_SIZE, F(render_w), F(render_h), 0, 0, "Auto", NULL, true, ERR_SIZE},
-    {"Display", "RenderScale", SET_INT, F(render_scale), 0, RENDER_SCALE_MIN, 100, NULL, NULL, true, ERR_SIZE},
+    {"Display", "RenderScale", SET_INT, F(render_scale), 0, RENDER_SCALE_MIN, RENDER_SCALE_MAX, NULL, NULL, true, ERR_SIZE},
+    {"Display", "UpscaleFilter", SET_CHOICE, F(upscale_sharp), 0, 0, 0, "Smooth|linear|bilinear,Sharp|nearest|point,FSR1|easu", NULL,
+     false, ERR_MISC},
+    {"Display", "FSR1Sharpness", SET_FLOAT, F(fsr1_sharpness), 0, 0.0f, 1.0f, NULL, NULL, false, ERR_MISC},
     {"Display", "AspectRatio", SET_ASPECT, F(aspect_ratio), 0, 0.5f, 10.0f, NULL, NULL, true, ERR_ASPECT},
     {"Display", "FOV", SET_FLOAT, F(fov), 0, 0.5f, 2.0f, NULL, NULL, false, ERR_VIEW},
     {"Display", "UIAnchor", SET_CHOICE, F(ui_anchor), 0, 0, 0,
      "Center|1|16:9,21:9|2,32:9|3,Edges,iPhone classic 3:2,iPhone 5-8 16:9,iPhone X-18 19.5:9,iPhone Duo outer,"
      "iPhone Duo inner,iPad / Pro 9.7-13 4:3,iPad mini 6-7,iPad Air 10.9-11,iPad Pro 11 (1st-3rd),iPad Pro 11 (M4/M5)",
-     anchor_values, true,
-     ERR_MISC},
+     anchor_values, true, ERR_MISC},
     ON_OFF("Display", "FillScreen", fill_screen, true),
+    // (1.0.2) the HUD's size, in percent: the field keeps 100 minus it (0, the default: 100 %)
+    {"Display", "HUDSize", SET_CHOICE, F(hud_shrink), 0, 0, 0, "100,95,90,85,80,75,70,65,60", hud_shrink_values, false,
+     ERR_MISC},
     {"Display", "GPU", SET_TEXT, F(gpu), sizeof g_config.gpu, 0, 0, NULL, NULL, true, ERR_MISC},
     {"Anti-aliasing", "MSAA", SET_CHOICE, F(msaa), 0, 0, 0, "Off|none|0|1|1x,2x|2,4x|4,8x|8", msaa_values, false, ERR_MISC},
     ON_OFF("Anti-aliasing", "FXAA", fxaa, false),
@@ -870,18 +1027,33 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Upscaler", "AnimSurf", fsr_animsurf, true),
     {"Graphics", "DrawDistance", SET_FLOAT, F(draw_distance), 0, 0.0f, 10.0f, NULL, NULL, false, ERR_DRAW},
     ON_OFF("Graphics", "SmoothGradients", smooth_gradients, false),
-    {"Performance", "FPS|FrameRate", SET_INT, F(fps), 0, 30, FPS_MAX, NULL, NULL, false, ERR_MISC},
+    ON_OFF("Graphics", "FrameGen", frame_gen, false),
+    ON_OFF("Graphics", "FullTextures", full_textures, true),
+    ON_OFF("Graphics", "PS1Filter", ps1_filter, false),
+    ON_OFF("Graphics", "TextOutline", text_outline, false),
+    {"Colour", "Hue", SET_INT, F(colour_hue), 0, -180, 180, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "Temperature", SET_INT, F(colour_temperature), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "Tint", SET_INT, F(colour_tint), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "Brightness", SET_INT, F(colour_brightness), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "Contrast", SET_INT, F(colour_contrast), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "Saturation", SET_INT, F(colour_saturation), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "Gamma", SET_INT, F(colour_gamma), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "Preset1", SET_TEXT, F(colour_preset[0]), sizeof g_config.colour_preset[0], 0, 0, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "Preset2", SET_TEXT, F(colour_preset[1]), sizeof g_config.colour_preset[1], 0, 0, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "Preset3", SET_TEXT, F(colour_preset[2]), sizeof g_config.colour_preset[2], 0, 0, NULL, NULL, false, ERR_COLOUR},
+    ON_OFF("Colour", "HDR", hdr, true),
+    {"Colour", "HDRBrightness", SET_INT, F(hdr_brightness), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "HDRHighlights", SET_INT, F(hdr_highlights), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
+    {"Performance", "FPS|FrameRate", SET_INT, F(fps), 0, FPS_MIN, FPS_MAX, NULL, NULL, false, ERR_MISC},
     ON_OFF("Performance", "TownFpsSaver", town_fps_saver, false),
     ON_OFF("Performance", "VSync", vsync, false),
     ON_OFF("Performance", "ShaderPrewarm", shader_prewarm, true),
-    {"Performance", "LowEnd", SET_CHOICE, F(low_end), 0, 0, 0, "Off|false|no|0,On|true|yes|1,Toaster|tostadora|2", NULL, true,
+    {"Performance", "LowEnd", SET_CHOICE, F(low_end), 0, 0, 0, "Off|false|no|0,On|true|yes|1,Toaster|tostadora|2,Brick|ladrillo|3", NULL, true,
      ERR_MISC},
     ON_OFF("Performance", "Shadows", shadows, false),
-#ifndef MHGU_IOS
-    ON_OFF("Performance", "Bloom", bloom, false),
-#endif
     ON_OFF("Performance", "Grass", grass, false),
     ON_OFF("Performance", "Effects", effects, false),
+    ON_OFF("Performance", "Bloom", bloom, false),
     {"Performance", "AdrenoFix", SET_CHOICE, F(adreno_fix), 0, 0, 0, "Auto,Off", NULL, true, ERR_MISC},
 #ifdef __ANDROID__
     ON_OFF("Performance", "ShowStats", show_stats, false),
@@ -897,6 +1069,7 @@ const ConfigSetting g_settings[] = {
     {"Controls", "ChatKey", SET_TEXT, F(chat_key), sizeof g_config.chat_key, 0, 0, NULL, NULL, false, ERR_MISC},
     {"Mouse", "MouseSensitivity", SET_FLOAT, F(mouse_sensitivity), 0, 0.1f, 10.0f, NULL, NULL, false, ERR_VIEW},
     ON_OFF("Controls", "PhoneRumble", phone_rumble, false),
+    {"Controls", "CameraShake", SET_INT, F(camera_shake), 0, 0, 100, NULL, NULL, false, ERR_MISC},
     ON_OFF("Controls", "LockOn", lock_on, false),
     ON_OFF("Controls", "GyroAim", gyro_aim, false),
     {"Controls", "GyroSensitivity", SET_FLOAT, F(gyro_sensitivity), 0, 0.2f, 3.0f, NULL, NULL, false, ERR_VIEW},
@@ -932,15 +1105,27 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Touch", "StickRun", touch_show[TB_STICK_RUN], false),
     ON_OFF("Touch", "GuardSlide", touch_show[TB_GUARD_SLIDE], false),
     ON_OFF("Touch", "ShowLockOn", touch_show[TB_LOCKON], false),
+    ON_OFF("Touch", "ShowMapButton", touch_show[TB_MAP_BUTTON], false),  // (1.0.2)
     ON_OFF("Touch", "FloatingStick", touch_show[TB_FLOAT_STICK], false),
     ON_OFF("Touch", "ShowMenuLR", touch_show[TB_MENU_LR], false),
     ON_OFF("Touch", "DpadInMenus", touch_show[TB_DPAD_MENUS], false),
     ON_OFF("Touch", "ArtsWithController", touch_show[TB_ARTS_PAD], false),
+    ON_OFF("Touch", "HoldToHide", touch_show[TB_HOLD_HIDE], false),
+    ON_OFF("Touch", "SlideBoth", touch_show[TB_SLIDE_BOTH], false),
+    ON_OFF("Touch", "CameraRightHalf", touch_show[TB_CAM_RIGHT], false),  // (1.0.2, S-CAM)
+    ON_OFF("Touch", "ShowWeaponTree", touch_show[TB_WEAPON_TREE], false),  // (1.0.2: runtime/weapon_tree.h)
+// (Combo<n>Pad: PADB_*'s order, config.h; 1.0.1.1's names first, as it wrote them; a version that doesn't know a name
+// reads None)
+#define COMBO_PADS "None,L3,R3,Minus,Guide,Misc,Paddle1,Paddle2,Paddle3,Paddle4,Touchpad,A,B,X,Y,L,R,ZL,ZR,Plus,Up,Down,Left,Right," \
+    "Raw0,Raw1,Raw2,Raw3,Raw4,Raw5,Raw6,Raw7,Raw8,Raw9,Raw10,Raw11,Raw12,Raw13,Raw14,Raw15,Raw16,Raw17,Raw18,Raw19,Raw20,Raw21,Raw22,Raw23,Raw24,Raw25,Raw26,Raw27,Raw28,Raw29,Raw30,Raw31,Raw32,Raw33,Raw34,Raw35,Raw36,Raw37,Raw38,Raw39,Raw40,Raw41,Raw42,Raw43,Raw44,Raw45,Raw46,Raw47,Raw48,Raw49,Raw50,Raw51,Raw52,Raw53,Raw54,Raw55,Raw56,Raw57,Raw58,Raw59,Raw60,Raw61,Raw62,Raw63"
 #define COMBO(n) {"Touch", "Combo" #n, SET_TEXT, F(touch_combo[n - 1]), sizeof g_config.touch_combo[0], 0, 0, NULL, NULL, false, ERR_MISC}, \
-    {"Touch", "Combo" #n "Pad", SET_CHOICE, F(touch_combo_pad[n - 1]), 0, 0, 0, \
-     "None,L3,R3,Minus,Guide,Misc,Paddle1,Paddle2,Paddle3,Paddle4,Touchpad", NULL, false, ERR_MISC}
+    {"Touch", "Combo" #n "Pad", SET_CHOICE, F(touch_combo_pad[n - 1]), 0, 0, 0, COMBO_PADS, NULL, false, ERR_MISC}
     COMBO(1), COMBO(2), COMBO(3), COMBO(4), COMBO(5), COMBO(6),
-    {"Touch", "CameraSpeed", SET_FLOAT, F(touch_camera), 0, 1.0f, 10.0f, NULL, NULL, false, ERR_VIEW},
+#define COMBO_PAD(n) {"Touch", "Combo" #n "Pad", SET_CHOICE, F(touch_combo_pad[n - 1]), 0, 0, 0, COMBO_PADS, NULL, false, ERR_MISC}
+    COMBO_PAD(7), COMBO_PAD(8), COMBO_PAD(9), COMBO_PAD(10), COMBO_PAD(11), COMBO_PAD(12), COMBO_PAD(13), COMBO_PAD(14),
+    COMBO_PAD(15),  // (1.0.2: the buttons of 7 to 15 are only in the layout profiles)
+    {"Touch", "CameraSpeed", SET_FLOAT, F(touch_camera), 0, 0.2f, 5.0f, NULL, NULL, false, ERR_VIEW},
+    {"Touch", "CameraSmoothing", SET_INT, F(touch_cam_smooth), 0, 0, 100, NULL, NULL, false, ERR_MISC},
     {"Touch", "Opacity", SET_FLOAT, F(touch_opacity), 0, 0.2f, 1.0f, NULL, NULL, false, ERR_VIEW},
     ON_OFF("Touch", "Vibration", touch_vibration, false),
     KEYS("MoveUp", BIND_MOVE_UP), KEYS("MoveDown", BIND_MOVE_DOWN), KEYS("MoveLeft", BIND_MOVE_LEFT),
@@ -954,6 +1139,9 @@ const ConfigSetting g_settings[] = {
     // (not "Combo1": [Touch] has that key, and a key names one setting whatever its section)
     KEYS("Combo1Key", BIND_COMBO1), KEYS("Combo2Key", BIND_COMBO2), KEYS("Combo3Key", BIND_COMBO3),
     KEYS("Combo4Key", BIND_COMBO4), KEYS("Combo5Key", BIND_COMBO5), KEYS("Combo6Key", BIND_COMBO6),
+    KEYS("Combo7Key", BIND_COMBO7), KEYS("Combo8Key", BIND_COMBO8), KEYS("Combo9Key", BIND_COMBO9),
+    KEYS("Combo10Key", BIND_COMBO10), KEYS("Combo11Key", BIND_COMBO11), KEYS("Combo12Key", BIND_COMBO12),
+    KEYS("Combo13Key", BIND_COMBO13), KEYS("Combo14Key", BIND_COMBO14), KEYS("Combo15Key", BIND_COMBO15),
     {"Multiplayer", "Port", SET_INT, F(ldn_port), 0, 1, 65535, NULL, NULL, true, ERR_NET},
     {"Multiplayer", "Join", SET_TEXT, F(ldn_join), sizeof g_config.ldn_join, 0, 0, NULL, NULL, true, ERR_NET},
     {"Multiplayer", "Server", SET_TEXT, F(ldn_server), sizeof g_config.ldn_server, 0, 0, NULL, NULL, false, ERR_SERVER},
@@ -980,12 +1168,24 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Village Quests", "VillageQuestsInHub", village_in_hub, true),
     {"Village Quests", "HubHP", SET_FACTOR, F(hp.village), 0, HP_SCALE_MIN, HP_SCALE_MAX, NULL, NULL, true, ERR_VILLAGE},
     ON_OFF("Quest Rewards", "SendAllRewards", send_all_rewards, false),  // (runtime/hle/rewards.c reads it as it acts)
+    ON_OFF("Gathering", "GatherAll", gather_all, false),  // (runtime/hle/gather.c reads it as it acts)
+    ON_OFF("Hunting Aids", "MonstersOnMap", monsters_on_map, false),  // (runtime/hle/huntaids.c, each frame)
+    ON_OFF("Hunting Aids", "DamageNumbers", damage_numbers, false),
+    {"Hunting Aids", "DamageNumberSize", SET_CHOICE, F(number_size), 0, 0, 0, "Small,Medium,Large", number_size_values,
+     false, ERR_MISC},
+    {"Hunting Aids", "DamageNumberColour", SET_CHOICE, F(number_colour), 0, 0, 0,
+     "White,Yellow,Red,LightBlue|light blue|blue,Green,ByHit|by hit|hit", NULL, false, ERR_MISC},
+    {"Hunting Aids", "DamageNumberStyle", SET_CHOICE, F(number_style), 0, 0, 0, "Classic,Outlined,Compact,Burst", NULL,
+     false, ERR_MISC},
+    ON_OFF("Hunting Aids", "MonsterHealthBars", monster_bars, false),
     ON_OFF("Discord", "RichPresence", discord, false),
     ON_OFF("Discord", "ShowHunter", discord_hunter, false),
     ON_OFF("Bonus Content", "BonusContent", bonus_content, true),
+    ON_OFF("Comforts", "FlexCancel", flex_cancel, false),  // (runtime/hle/flexcancel.c reads it as it acts)
     {"Audio", "Volume", SET_INT, F(volume), 0, 0, 100, NULL, NULL, false, ERR_MISC},
     ON_OFF("Audio", "MuteInBackground", mute_in_background, false),
     ON_OFF("Audio", "Reverb", reverb, false),
+    ON_OFF("Audio", "ScreenRecording", rec_audio, false),
     ON_OFF("Application", "PauseInBackground", pause_background, false),
     ON_OFF("Application", "PauseInMenu", pause_menu, false),
     ON_OFF("Application", "ConfirmExit", confirm_exit, false),
@@ -1317,10 +1517,7 @@ bool config_help(const char *key, char *buf, size_t size) {
 
 static int desktop_w, desktop_h;
 static bool render_auto = true;
-static bool g_shadows_set;  // (an older file may lack Shadows; LowEnd then takes them off)
-#ifndef MHGU_IOS
-static bool g_bloom_set;
-#endif
+static bool g_shadows_set, g_bloom_set;  // (the file says Shadows / Bloom: an older one doesn't, and LowEnd then takes them off)
 static bool g_lock_buttons_set;          // (it says LockOnButtons: one of 0.1.8 or before doesn't)
 
 static void set_key(const char *key, char *val, int line) {
@@ -1329,12 +1526,6 @@ static void set_key(const char *key, char *val, int line) {
     snprintf(v, sizeof v, "%s", val);
     squash(k);
     squash(v);
-#ifdef MHGU_IOS
-    if (!strcasecmp(k, "bloom")) {  // Older INI files may say On; bloom and depth of field stay off on iOS.
-        LOG("[config] line %d: Bloom is fixed off by this build (ignored)\n", line);
-        return;
-    }
-#endif
     if (!strncmp(k, "quest", 5) && isdigit((unsigned char)k[5])) {  // [Monster HP] Quest<number> = factors
         HpScale *h = &g_config.hp;
         char *end;
@@ -1369,9 +1560,7 @@ static void set_key(const char *key, char *val, int line) {
     const ConfigSetting *s = config_setting(key);
     if (!s) { LOG("[config] line %d: unknown setting \"%s\" (ignored)\n", line, key); return; }
     if (s->field == offsetof(Config, shadows)) g_shadows_set = true;
-#ifndef MHGU_IOS
     if (s->field == offsetof(Config, bloom)) g_bloom_set = true;
-#endif
     if (s->field == offsetof(Config, lock_buttons)) g_lock_buttons_set = true;
     if (!config_parse(s, val, &g_config))
         LOG("[config] line %d: \"%s\" is not a value %s takes; using the default\n", line, val, key);
@@ -1441,19 +1630,31 @@ static void fit_aspect(int w, int h, float aspect, int *rw, int *rh) {
 // whole size it drew 9 times the pixels of the 3D at 33%, and a phone with an Adreno 710 was slower with LowEnd than
 // without; Toaster: at most TOASTER_HUD_LINES, for the HUD, the game's last draw and the window's copy)
 static void lowend_hud(int h, int tw, int th, float aspect) {
-    int ow, oh, cap = g_config.low_end == LOW_END_TOASTER ? TOASTER_HUD_LINES : h * 2 > 720 ? h * 2 : 720;
+    int ow, oh, cap = g_config.low_end >= LOW_END_TOASTER ? TOASTER_HUD_LINES : h * 2 > 720 ? h * 2 : 720;
     if (th > cap) fit_aspect(tw * cap / th, cap, aspect, &ow, &oh);
     else fit_aspect(tw, th, aspect, &ow, &oh);
     g_fsr_output[0] = (uint32_t)ow, g_fsr_output[1] = (uint32_t)oh;
 }
+// (1.0.2: a phone's UpscaleFilter FSR1 without Low-end mode: the 3D picture w x h scaled up by FSR 1 to the screen's size,
+// in the picture's shape, with the HUD drawn there over it as on a desktop, fsr.c; without it the HUD and the letters are
+// part of the small picture, which FSR 1 would then sharpen too. The HUD's picture at the screen's size costs some GPU:
+// the player's choice, off by default)
+static void fsr1_hud(int w, int h, int tw, int th, float aspect) {
+    int ow, oh;
+    fit_aspect(tw, th, aspect, &ow, &oh);
+    if (ow <= w && oh <= h) return;
+    g_fsr_output[0] = (uint32_t)ow, g_fsr_output[1] = (uint32_t)oh;
+    LOG("[config] UpscaleFilter FSR1: the HUD at %dx%d over the %dx%d 3D picture\n", ow, oh, w, h);
+}
 #endif
 
 #ifndef __ANDROID__
-// (a desktop) What the menu's Low-end mode (1) or Toaster (LOW_END_TOASTER) sets RenderScale to: the 3D picture about
-// LOW_END_LINES or TOASTER_LINES tall whatever the screen - Low-end 66% at 1080p, 50% at 1440p, 33% at 4K, 93% at 768p;
-// Toaster 50%, 37%, 25%, 70% - never under 33% (Toaster: 25%) nor over 100%. Of the height config_load fits the 3D
+// (a desktop) What the menu's Low-end mode (1), Toaster (LOW_END_TOASTER) or Brick (LOW_END_BRICK) sets RenderScale to: the
+// 3D picture about LOW_END_LINES, TOASTER_LINES or BRICK_LINES tall whatever the screen - Low-end 66% at 1080p, 50% at
+// 1440p, 33% at 4K, 93% at 768p; Toaster 50%, 37%, 25%, 70%; Brick 33%, 25%, 16%, 46% - never under 33% (Toaster: 25%,
+// Brick: BRICK_SCALE) nor over 100%. Of the height config_load fits the 3D
 // picture to: Resolution's (Desktop: the desktop's; Borderless at most the desktop's), in the picture's shape.
-int config_lowend_scale(const Config *c, int mode) {
+static int fitted_height(const Config *c) {
     int dw = desktop_w > 0 ? desktop_w : 1920, dh = desktop_h > 0 ? desktop_h : 1080;
     bool own = c->width > 0 && c->height > 0;
     int tw = own ? c->width : dw, th = own ? c->height : dh;
@@ -1463,8 +1664,12 @@ int config_lowend_scale(const Config *c, int mode) {
     if (fabsf(aspect - 16.0f / 9.0f) < 0.01f) aspect = 16.0f / 9.0f;
     int w, h;
     fit_aspect(tw, th, aspect, &w, &h);
-    bool toaster = mode == LOW_END_TOASTER;
-    int least = toaster ? 25 : 33, s = h > 0 ? (toaster ? TOASTER_LINES : LOW_END_LINES) * 100 / h : 100;
+    return h;
+}
+int config_lowend_scale(const Config *c, int mode) {
+    int h = fitted_height(c);
+    int lines = mode == LOW_END_BRICK ? BRICK_LINES : mode == LOW_END_TOASTER ? TOASTER_LINES : LOW_END_LINES;
+    int least = mode == LOW_END_BRICK ? BRICK_SCALE : mode == LOW_END_TOASTER ? 25 : 33, s = h > 0 ? lines * 100 / h : 100;
     return s < least ? least : s > 100 ? 100 : s;
 }
 #endif
@@ -1489,9 +1694,6 @@ static void append_missing_sections(const char *path, const char *seen) {
 }
 
 void config_load(void) {
-#ifdef MHGU_IOS
-    g_config.bloom = 0;  // Bloom and depth of field stay off, including when loading an older INI.
-#endif
     char path[1100];
     config_path(path, sizeof path);
     FILE *f = fopen(path, "r");
@@ -1542,6 +1744,13 @@ void config_load(void) {
         fclose(f);
         append_missing_sections(path, seen);
     }
+    for (int i = 0; i < COLOUR_PRESETS; i++) {  // (1.0.2: a preset that isn't seven whole numbers stays empty, said once)
+        ColourAdjust a;
+        if (*g_config.colour_preset[i] && !colour_preset_parse(g_config.colour_preset[i], &a)) {
+            LOG("[config] [Colour] Preset%d \"%s\" is not seven whole numbers: left empty\n", i + 1, g_config.colour_preset[i]);
+            g_config.colour_preset[i][0] = 0;
+        }
+    }
     recent_tidy(g_config.ldn_recent_server[0], LDN_RECENT, sizeof g_config.ldn_recent_server[0], true);
     recent_tidy(g_config.ldn_recent_key[0], LDN_RECENT, sizeof g_config.ldn_recent_key[0], false);
 
@@ -1550,11 +1759,9 @@ void config_load(void) {
 #ifdef __ANDROID__
     if (f && !g_shadows_set && g_config.low_end) g_config.shadows = 0;
 #else
-    if (f && !g_shadows_set && g_config.low_end == LOW_END_TOASTER) g_config.shadows = 0;
+    if (f && !g_shadows_set && g_config.low_end >= LOW_END_TOASTER) g_config.shadows = 0;
 #endif
-#ifndef MHGU_IOS
-    if (f && !g_bloom_set && g_config.low_end) g_config.bloom = 0;  // (LowEnd alone left bloom out up to 0.1.6)
-#endif
+    if (f && !g_bloom_set && g_config.low_end) g_config.bloom = 0;  // (LowEnd alone left the bloom out up to 0.1.6)
     // (L and the target button, off by default up to 0.1.8, when a tap on the target camera's icon turned the lock-on: the
     // icons take no taps now, so a file of then gets both, once; the next save writes LockOnButtons and keeps the choice)
     if (f && (!g_lock_buttons_set || !g_config.lock_buttons)) {
@@ -1579,20 +1786,12 @@ void config_load(void) {
                               false);
         LOG("[config] the hub server and key in use listed in the menu (a file of an older version)\n");
     }
-    // iOS exposes a fixed 1080p baseline instead of Auto; migrate older Auto configs once.
-#ifdef MHGU_IOS
-    if (!g_config.render_w) {
-        g_config.render_w = 1920;
-        g_config.render_h = 1080;
-        LOG("[config] iOS: RenderResolution Auto migrated to 1920x1080\n");
-    }
-#endif
     // Keep Auto/Desktop and file values, rather than persisting temporary environment overrides.
     render_auto = !g_config.render_w;
     config_store_loaded(&g_config);
     const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
     desktop_w = dm ? dm->w : 1920, desktop_h = dm ? dm->h : 1080;
-#if defined(__ANDROID__) || defined(MHGU_IOS)
+#ifdef __ANDROID__
     // (the game is always landscape, but a phone that is locked or still upright says otherwise: the 3D picture and the
     // HUD would be laid out for that shape, narrow, with black at the sides, until the next start)
     if (desktop_h > desktop_w) {
@@ -1607,12 +1806,6 @@ void config_load(void) {
     if (e && parse_size(e, &w, &h)) g_config.display_mode = DISPLAY_WINDOWED, g_config.width = w, g_config.height = h;
     if (getenv("MHGU_HIDDEN")) g_config.display_mode = DISPLAY_WINDOWED;
     if ((e = getenv("MHGU_MSAA"))) g_config.msaa = atoi(e) >= 8 ? 8 : atoi(e) >= 4 ? 4 : atoi(e) >= 2 ? 2 : 1;
-#ifdef MHGU_IOS
-    // MoltenVK on iOS can advertise general MSAA sample counts while rejecting the game's
-    // R16G16B16A16_UNORM resolve destination. Keep the renderer on its safe no-MSAA path.
-    if (g_config.msaa != 1) LOG("[config] iOS: MSAA is not supported by the color resolve path; using Off\n");
-    g_config.msaa = 1;
-#endif
     if ((e = getenv("MHGU_FXAA"))) g_config.fxaa = atoi(e) != 0;
     if ((e = getenv("MHGU_RT16"))) g_config.smooth_gradients = atoi(e) != 0;
     if ((e = getenv("MHGU_BACKGROUND_INPUT"))) g_config.background_input = atoi(e) != 0;
@@ -1628,21 +1821,21 @@ void config_load(void) {
     if ((e = getenv("MHGU_UI_ANCHOR"))) config_parse(config_setting("UIAnchor"), e, &g_config);
     e = getenv("MHGU_RENDER");
     if (e && parse_size(e, &w, &h)) render_auto = false, g_config.render_w = w, g_config.render_h = h;
-    // (test runs, the device's own settings left as they are: MHGU_LOWEND=0|1|2 (Toaster), MHGU_SCALE=<percent>,
+    // (test runs, the device's own settings left as they are: MHGU_LOWEND=0|1|2 (Toaster)|3 (Brick), MHGU_SCALE=<percent>,
     // MHGU_SHADOWS=0|1, MHGU_BLOOM=0|1, MHGU_GRASS=0|1, MHGU_FPS_LIMIT=<fps>; not saved)
-    if ((e = getenv("MHGU_LOWEND"))) g_config.low_end = atoi(e) < 0 ? 0 : atoi(e) > 2 ? 2 : atoi(e);
+    if ((e = getenv("MHGU_LOWEND"))) g_config.low_end = atoi(e) < 0 ? 0 : atoi(e) > LOW_END_BRICK ? LOW_END_BRICK : atoi(e);
     if ((e = getenv("MHGU_BLOOM"))) g_config.bloom = atoi(e) != 0, config_live_test(&g_config);
     if ((e = getenv("MHGU_GRASS"))) g_config.grass = atoi(e) != 0, config_live_test(&g_config);
     if ((e = getenv("MHGU_EFFECTS"))) g_config.effects = atoi(e) != 0, config_live_test(&g_config);
-    if ((e = getenv("MHGU_FPS_LIMIT")) && atoi(e) >= 30 && atoi(e) <= FPS_MAX) g_config.fps = atoi(e), config_live_test(&g_config);
-    if ((e = getenv("MHGU_SCALE")) && atoi(e) >= 10 && atoi(e) <= 100) g_config.render_scale = atoi(e);
+    if ((e = getenv("MHGU_FPS_LIMIT")) && atoi(e) >= FPS_MIN && atoi(e) <= FPS_MAX) g_config.fps = atoi(e), config_live_test(&g_config);
+    if ((e = getenv("MHGU_SCALE")) && atoi(e) >= 10 && atoi(e) <= RENDER_SCALE_MAX) g_config.render_scale = atoi(e);
     if ((e = getenv("MHGU_SHADOWS"))) g_config.shadows = atoi(e) != 0, config_live_test(&g_config);
     if ((e = getenv("MHGU_FSR"))) g_config.fsr = atoi(e) != 0;  // (test runs: MHGU_FSR=0|1, MHGU_FSR_QUALITY=quality...)
 #ifdef __ANDROID__
     if (g_config.low_end) g_config.fsr = 0, g_config.fxaa = 0, g_config.msaa = 1;  // (none of them on a weak GPU)
 #else  // (a desktop's Low-end mode keeps FXAA, one pass over a small picture: only Toaster turns it off too)
     if (g_config.low_end) g_config.fsr = 0, g_config.msaa = 1;
-    if (g_config.low_end == LOW_END_TOASTER) g_config.fxaa = 0;
+    if (g_config.low_end >= LOW_END_TOASTER) g_config.fxaa = 0;
 #endif
     if ((e = getenv("MHGU_FSR_UPSCALER")))  // (4 or fsr4, xess, anything else FSR 3.1)
         g_config.fsr_upscaler = !strcmp(e, "4") || !strcasecmp(e, "fsr4") ? FSR_UP_4 : !strncasecmp(e, "xess", 4) ? FSR_UP_XESS : FSR_UP_3;
@@ -1658,7 +1851,7 @@ void config_load(void) {
     // that shape, smaller, its parts at the top and bottom edges (nvn/vulkan/exec.c). Android: down to 5:4, a console's 4:3
     // screen filled. Wider than 16:9 shows more to the sides, narrower more above and below (camera_fovy, gen.py PATCHES).
     float aspect = g_config.aspect_ratio > 0 ? g_config.aspect_ratio : (float)tw / (float)th;
-#if defined(__ANDROID__) || defined(MHGU_IOS)
+#ifdef __ANDROID__
     const float narrowest = 1.25f;
 #else
     const float narrowest = 1.6f;
@@ -1684,6 +1877,12 @@ void config_load(void) {
             LOG("[config] RenderScale %d%% would be below 320x180: using %d%%\n", g_config.render_scale, s);
         }
         fit_aspect(tw * s / 100, th * s / 100, aspect, &w, &h);
+        if (w > RENDER_SIDE_MAX || h > RENDER_SIDE_MAX) {  // (1.0.2: above 100%, never past what a GPU's images allow)
+            int sw = w, sh = h;
+            fit_aspect(w > h ? RENDER_SIDE_MAX : RENDER_SIDE_MAX * w / h, w > h ? RENDER_SIDE_MAX * h / w : RENDER_SIDE_MAX,
+                       aspect, &w, &h);
+            LOG("[config] RenderScale %d%% would be %dx%d, more than %d a side: using %dx%d\n", s, sw, sh, RENDER_SIDE_MAX, w, h);
+        }
 #ifdef __ANDROID__
         // (a 3D picture a few lines under 720 is 720 lines tall instead, the game's own HUD canvas height: 66% of a
         // 1080-line screen gave 1582x712, and an Adreno on a Vulkan 1.1 driver got AdrenoFix's 2x MSAA for those 8 lines
@@ -1696,8 +1895,12 @@ void config_load(void) {
         }
 #endif
         if (s < 100) LOG("[config] RenderScale %d%%: the 3D picture at %dx%d (screen %dx%d)\n", s, w, h, tw, th);
+        if (s > 100)  // (1.0.2, S11: the whole frame drawn bigger and scaled down as it is shown; no HUD of its own, FSR or filter)
+            LOG("[config] RenderScale %d%%: the picture at %dx%d, scaled down to the screen %dx%d as it is shown (above 100%%: "
+                "the player's own risk)\n", s, w, h, tw, th);
 #ifdef __ANDROID__
         if (g_config.low_end && !g_config.fsr && s < 100) lowend_hud(h, tw, th, aspect);
+        else if (g_config.upscale_sharp == UPSCALE_FSR1 && !g_config.fsr && s < 100) fsr1_hud(w, h, tw, th, aspect);
 #else
         // (a desktop, any RenderScale below 100 with or without Low-end mode: the HUD and the text stay sharp over the
         // smaller 3D picture, drawn at the screen's whole size (fsr.c's plain scaling, vk_fsr_init). A PC's GPU affords
@@ -1718,9 +1921,13 @@ void config_load(void) {
     } else {
         int rw = g_config.render_w, rh = g_config.render_h;
 #ifdef __ANDROID__
-        // (a phone's exact size, the menu's 3D resolution "Exact size": 320x180 to the screen's own)
-        rw = rw < 320 ? 320 : rw > tw ? tw : rw;
-        rh = rh < 180 ? 180 : rh > th ? th : rh;
+        // (a phone's exact size, the menu's 3D resolution "Exact size": 320x180 to the screen's own; 1.0.2, S11: to twice it,
+        // RenderScale's 200%)
+        int mw = tw * RENDER_SCALE_MAX / 100, mh = th * RENDER_SCALE_MAX / 100;
+        if (mw > RENDER_SIDE_MAX) mw = RENDER_SIDE_MAX;
+        if (mh > RENDER_SIDE_MAX) mh = RENDER_SIDE_MAX;
+        rw = rw < 320 ? 320 : rw > mw ? mw : rw;
+        rh = rh < 180 ? 180 : rh > mh ? mh : rh;
 #endif
         fit_aspect(rw, rh, aspect, &w, &h);
         if (w != g_config.render_w || h != g_config.render_h)
@@ -1729,7 +1936,20 @@ void config_load(void) {
 #ifdef __ANDROID__
         LOG("[config] RenderResolution: the 3D picture at %dx%d (screen %dx%d)\n", w, h, tw, th);
         if (g_config.low_end && !g_config.fsr && h < th) lowend_hud(h, tw, th, aspect);  // (as a percent's)
+        else if (g_config.upscale_sharp == UPSCALE_FSR1 && !g_config.fsr && h < th) fsr1_hud(w, h, tw, th, aspect);
 #endif
+    }
+    {   // ([Display] UpscaleFilter's: FSR off and a 3D picture smaller than at 100%, what the filter scales up; the HUD at
+        // the screen's size over it (fsr.c's plain scaling) or in it (a phone without Low-end mode, a smaller
+        // RenderResolution: exec.c vk_present_draw))
+        int fw, fh;
+        fit_aspect(tw, th, aspect, &fw, &fh);
+        g_scaled_3d = !g_config.fsr && (w < fw || h < fh);
+        if (g_scaled_3d && g_config.upscale_sharp == UPSCALE_SHARP)
+            LOG("[config] UpscaleFilter Sharp: the %dx%d 3D picture scaled up by its nearest pixels\n", w, h);
+        if (g_scaled_3d && g_config.upscale_sharp == UPSCALE_FSR1)
+            LOG("[config] UpscaleFilter FSR1: the %dx%d 3D picture scaled up by FSR 1 (EASU, then RCAS at %.2f) under the "
+                "HUD\n", w, h, g_config.fsr1_sharpness);
     }
     if (render_auto && g_config.fsr && g_config.render_scale < 100)
         LOG("[config] RenderScale %d%% not used: FSR is on (FSRQuality sets the 3D size)\n", g_config.render_scale);
@@ -1782,8 +2002,8 @@ void config_load(void) {
              : g_config.ui_anchor == UI_32_9 ? 32.0f / 9.0f
              : g_config.ui_anchor == UI_21_9 ? 21.0f / 9.0f
              : device_anchor >= 0 && device_anchor < (int)(sizeof device_anchor_aspects / sizeof device_anchor_aspects[0])
-                 ? device_anchor_aspects[device_anchor]
-                 : 16.0f / 9.0f;
+                   ? device_anchor_aspects[device_anchor]
+                   : 16.0f / 9.0f;
     g_ui_anchor_aspect = ui < aspect ? ui : aspect;
     g_ui_size[1] = 720;
     g_ui_size[0] = (uint32_t)(720.0f * g_ui_anchor_aspect + 0.5f) & ~1u;
