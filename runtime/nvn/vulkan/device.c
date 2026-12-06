@@ -2046,3 +2046,5 @@ void backend_init(void) {
     __atomic_store_n(&dm_started, true, __ATOMIC_RELAXED);  // (device memory taken from here on is logged)
 #endif
 }
+
+void vk_framegen_eval(void) {}
