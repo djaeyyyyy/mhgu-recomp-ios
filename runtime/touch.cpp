@@ -94,7 +94,9 @@ void overlay_retire_texture(ImTextureData *tex);
 #include "perfstats.h"  // (perfstats_rect: the FPS counter's plate, which the editor moves)
 #include "hunt_aids.h"  // (hunt_bars_rect: the monster health bars, which the editors move and size)
 #include "savefolder.h"  // (savefolder_chosen: the layout profiles' folder)
+extern "C" {
 #include "unzip.h"       // (a profile's .zip: Import, S3)
+}
 #include "zipw.h"        // (...and Export)
 #include <ctime>
 #ifdef __ANDROID__
