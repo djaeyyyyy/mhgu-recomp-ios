@@ -7243,7 +7243,7 @@ void draw_credits() {
     const Theme &th = theme();
     ImFont *font = ImGui::GetFont();
     const char *title = app_title();
-    const std::string lines[] = {
+    std::vector<std::string> lines = {
         std::string(tr("Version")) + " " MHGU_VERSION "  \xC2\xB7  " + tr("by") + " khorne-hub",
         tr("Free, made by fans"),
         std::string(tr("Official download:")) + " github.com/khorne-hub/gu-native",
@@ -7269,7 +7269,7 @@ void draw_credits() {
     }
     const float tsz = std::floor(f * 1.5f), small = std::floor(f * .85f), gap = std::floor(f * .4f), pad = std::floor(f * 1.3f);
     const float line = std::max(1.f, std::floor(f * .09f));
-    const float h = tsz + gap * 3 + 4 * (f + gap) + gap + small * 2 + gap * .5f;
+    const float h = tsz + gap * 3 + (float)lines.size() * (f + gap) + gap + small * 2 + gap * .5f;
     const ImVec2 c(vp->Pos.x + vp->Size.x * .5f, vp->Pos.y + vp->Size.y * .5f);
     const ImRect box(ImVec2(std::floor(c.x - w * .5f - pad), std::floor(c.y - h * .5f - pad)),
                      ImVec2(std::floor(c.x + w * .5f + pad), std::floor(c.y + h * .5f + pad)));

@@ -34,6 +34,7 @@
 #include "net/discord.h"
 #include "net/net.h"
 #include "overlay.h"
+extern "C" bool overlay_chat_floating(void);
 #include "settings_panel.h"
 #include "touch.h"
 
