@@ -1047,10 +1047,13 @@ static void create_device(void) {
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g_vk.qfam};
     VK_CHECK(vkCreateCommandPool(g_vk.dev, &pi, NULL, &g_vk.pool));
 
-    // pipeline cache: cache/vk_pipelines.bin (written at exit)
+    // pipeline cache: cache/vk_pipelines.bin (written at exit). iOS bypasses the
+    // driver's persistent cache while keeping translated-program and SPIR-V caches;
+    // its opaque Metal-backed data was associated with graphics corruption on relaunch.
     size_t sz = 0;
     void *data = NULL;
-    FILE *fp = fopen("cache/vk_pipelines.bin", "rb");
+    const bool no_driver_cache = getenv("MHGU_NO_VK_PIPELINE_CACHE") != NULL;
+    FILE *fp = no_driver_cache ? NULL : fopen("cache/vk_pipelines.bin", "rb");
     if (fp) {
         fseek(fp, 0, SEEK_END);
         sz = (size_t)ftell(fp);
@@ -1066,8 +1069,9 @@ static void create_device(void) {
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
     free(data);
-    LOG("[vk] the driver's pipeline cache: %zu KB from the last run%s\n", sz >> 10,
-        !sz ? "" : taken ? "" : " (refused by the driver: begun empty)");
+    if (no_driver_cache) LOG("[vk] the driver's pipeline cache disabled by MHGU_NO_VK_PIPELINE_CACHE\n");
+    else LOG("[vk] the driver's pipeline cache: %zu KB from the last run%s\n", sz >> 10,
+             !sz ? "" : taken ? "" : " (refused by the driver: begun empty)");
 }
 
 // (one write at a time: the background, the exit and the compile workers' saves, exec.c pcache_autosave)
@@ -1075,7 +1079,7 @@ static pthread_mutex_t pcache_save_lock = PTHREAD_MUTEX_INITIALIZER;
 static size_t pipeline_cache_write(void);
 static void pipeline_cache_save(void) { vk_pipeline_cache_save(); }
 size_t vk_pipeline_cache_save(void) {
-    if (!g_vk.dev || !g_vk.pcache) return 0;
+    if (getenv("MHGU_NO_VK_PIPELINE_CACHE") || !g_vk.dev || !g_vk.pcache) return 0;
     pthread_mutex_lock(&pcache_save_lock);
     size_t kb = pipeline_cache_write();
     pthread_mutex_unlock(&pcache_save_lock);
