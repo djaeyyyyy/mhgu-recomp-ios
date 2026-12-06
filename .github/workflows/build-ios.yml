@@ -117,7 +117,7 @@ jobs:
         run: |
           NCPU=$(sysctl -n hw.ncpu)
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          FLAGS="-target arm64-apple-ios$IOS_MIN -isysroot$SDK"
+          FLAGS="-target arm64-apple-ios$IOS_MIN -isysroot $SDK"
           git clone --depth 1 --branch $FFMPEG_TAG https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
           cd ffmpeg-src
           ./configure --prefix=$GITHUB_WORKSPACE/deps-ffmpeg \
@@ -166,8 +166,13 @@ jobs:
           GH_TOKEN: ${{ secrets.PRIVATE_ASSETS_TOKEN }}
           ASSETS_REPO: ${{ secrets.PRIVATE_ASSETS_REPO }}
         run: |
+          if [ -z "$GH_TOKEN" ] || [ -z "$ASSETS_REPO" ]; then
+            echo "::error::Secret PRIVATE_ASSETS_TOKEN atau PRIVATE_ASSETS_REPO belum terpasang."
+            exit 1
+          fi
+
           mkdir -p _private_assets/extracted _private_game/exefs
-                    gh release download -R "$ASSETS_REPO" -D _private_assets -p '*'
+          gh release download -R "$ASSETS_REPO" -D _private_assets -p "*"
 
           for z in _private_assets/*.zip; do
             [ -f "$z" ] && unzip -q "$z" -d _private_assets/extracted -x "__MACOSX/*"
@@ -176,7 +181,119 @@ jobs:
             [ -f "$t" ] && tar -xzf "$t" -C _private_assets/extracted
           done
 
-          MAIN_BIN=$(find _private_assets -type f -name 'main' ! -path '*/__MACOSX/*' | head -n 1)
-          SDK_BIN=$(find _private_assets -type f -name 'sdk' ! -path '*/__MACOSX/*' | head -n 1)
-          if [ -z "$MAIN_BIN" ] \vert{}\vert{} [ -z "$SDK_BIN" ]; then
-            echo "::error::File exefs 'main' atau 'sdk' tidak ditemukan di release
+          MAIN_BIN=$(find _private_assets -type f -name main ! -path "*/__MACOSX/*" | head -n 1)
+          SDK_BIN=$(find _private_assets -type f -name sdk ! -path "*/__MACOSX/*" | head -n 1)
+          if [ -z "$MAIN_BIN" ] || [ -z "$SDK_BIN" ]; then
+            echo "::error::File exefs main atau sdk tidak ditemukan di release $ASSETS_REPO."
+            exit 1
+          fi
+
+          cp "$MAIN_BIN" _private_game/exefs/main
+          cp "$SDK_BIN" _private_game/exefs/sdk
+
+          python3 -m venv tools/venv
+          tools/venv/bin/pip install --quiet lz4 || true
+
+          make gen GAME=_private_game
+          rm -rf _private_assets _private_game
+
+      - name: Verify generated/ exists
+        run: |
+          if [ ! -d generated/main ] || [ ! -d generated/sdk ]; then
+            echo "::error::Folder generated/ belum terbentuk. Periksa secret PRIVATE_ASSETS_TOKEN & PRIVATE_ASSETS_REPO."
+            exit 1
+          fi
+
+      # The game code's objects: their sources are newer after a checkout, so they are touched once restored.
+      - name: Restore game code objects
+        id: cache-gen
+        uses: actions/cache/restore@v4
+        with:
+          path: obj/gen
+          key: ios-gen-o2-${{ hashFiles('generated/**', 'runtime/cpu.h', 'runtime/vfp.h', 'runtime/neon_rt.h', 'runtime/gamelib.h') }}
+
+      - name: Build MHGURecomp iOS binary
+        run: |
+          [ -d obj/gen ] && find obj/gen -name '*.o' -exec touch {} +
+          NCPU=$(sysctl -n hw.ncpu)
+          DIAG=${{ github.event_name == 'workflow_dispatch' && inputs.ios_diagnostics && '1' || '0' }}
+          WRITE_WATCH=0
+          [ "$GITHUB_REF_NAME" = "ios-gpu-writewatch-test" ] && WRITE_WATCH=1
+          [ "$GITHUB_REF_NAME" = "ios-safe-input-watch-test" ] && DIAG=1
+          [ "${{ github.event_name == 'workflow_dispatch' && inputs.ios_write_watch }}" = "true" ] && WRITE_WATCH=1
+          SUFFIX=-ios
+          [ "$DIAG" = 1 ] && SUFFIX=-ios-diagnostic
+          [ "$WRITE_WATCH" = 1 ] && SUFFIX=-ios-write-watch-test
+          [ "$GITHUB_REF_NAME" = "ios-safe-input-watch-test" ] && SUFFIX=-ios-crash-diagnostic
+          make -j$NCPU DEPS=deps GENOPT=-O2 IOS_VK_STATS=$DIAG IOS_DIAG=$DIAG IOS_WRITE_WATCH=$WRITE_WATCH VERSION="$(git log -1 --format=%s | sed -n 's/^Build //p')$SUFFIX"
+          file build/MHGURecomp
+
+      - name: Generate dSYM for crash symbolication
+        if: github.ref_name == 'ios-safe-input-watch-test' || (github.event_name == 'workflow_dispatch' && inputs.ios_crash_symbols)
+        run: |
+          xcrun dsymutil build/MHGURecomp -o MHGURecomp.dSYM
+          BIN_UUID=$(dwarfdump --uuid build/MHGURecomp | awk 'NR == 1 { print $2 }')
+          DSYM_UUID=$(dwarfdump --uuid MHGURecomp.dSYM | awk 'NR == 1 { print $2 }')
+          echo "MHGURecomp binary UUID: $BIN_UUID"
+          echo "MHGURecomp dSYM UUID:   $DSYM_UUID"
+          test -n "$BIN_UUID" && test "$BIN_UUID" = "$DSYM_UUID"
+
+      - name: Save game code objects
+        if: always() && steps.cache-gen.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: obj/gen
+          key: ios-gen-o2-${{ hashFiles('generated/**', 'runtime/cpu.h', 'runtime/vfp.h', 'runtime/neon_rt.h', 'runtime/gamelib.h') }}
+
+      - name: Package .app and .ipa bundle
+        run: |
+          APP_DIR="Payload/MHGURecomp.app"
+          mkdir -p "$APP_DIR"
+
+          # Copy main executable
+          cp build/MHGURecomp "$APP_DIR/MHGURecomp"
+
+          # Copy plists, icons and the recorded pipelines (runtime/nvn/vulkan/exec.c plist_load: beside the executable)
+          cp ios/Info.plist "$APP_DIR/Info.plist"
+          cp ios/Entitlements.plist "$APP_DIR/Entitlements.plist"
+          sips -s format png -z 152 152 ios/GameIcon.jpg --out "$RUNNER_TEMP/MHGUiOSRecompIcon.png" >/dev/null
+          cp "$RUNNER_TEMP/MHGUiOSRecompIcon.png" "$APP_DIR/Icon.png"
+          cp "$RUNNER_TEMP/MHGUiOSRecompIcon.png" "$APP_DIR/AppIcon60x60@2x.png"
+          cp "$RUNNER_TEMP/MHGUiOSRecompIcon.png" "$APP_DIR/AppIcon76x76@2x~ipad.png"
+          cp extras/pipelines.list "$APP_DIR/pipelines.list"
+
+          # Strip debug symbols to optimize size
+          xcrun strip -S "$APP_DIR/MHGURecomp"
+
+          # Clear extended attributes before signing
+          xattr -cr "$APP_DIR" 2>/dev/null || true
+
+          # Ad-hoc sign ONLY the inner executable with increased-memory-limit entitlement
+          # (Sideloaders read entitlements from the binary and re-sign the whole .app bundle on-device.)
+          codesign --force --sign - --entitlements ios/Entitlements.plist "$APP_DIR/MHGURecomp"
+
+          # Verify binary signature and entitlements
+          codesign -dvvv --entitlements :- "$APP_DIR/MHGURecomp"
+
+          # Remove bundle-level _CodeSignature so sideloaders can cleanly sign on-device
+          rm -rf "$APP_DIR/_CodeSignature"
+
+          # Create IPA archive
+          zip -r9 MHGURecomp.ipa Payload
+          ls -lh MHGURecomp.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MHGURecomp-iOS-ipa
+          path: MHGURecomp.ipa
+          retention-days: 3
+
+      - name: Upload matching iOS dSYM artifact
+        if: github.ref_name == 'ios-safe-input-watch-test' || (github.event_name == 'workflow_dispatch' && inputs.ios_crash_symbols)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MHGURecomp-iOS-dSYM
+          path: MHGURecomp.dSYM
+          retention-days: 14
+          if-no-files-found: error
