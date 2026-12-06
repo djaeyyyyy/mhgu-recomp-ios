@@ -1862,6 +1862,7 @@ static uint64_t ui_window_frame;  // the frame (g_present_count) that drew one o
 static struct { float x, y; uint8_t vanchor, hanchor; } ui_recent[UI_RECENT];
 static uint32_t ui_nrecent;  // (quads recorded this pass; the slot is the count modulo UI_RECENT)
 static bool ui_loading_pass;  // this pass draws the loading screen (its backdrop, layer 110, came first)
+static uint64_t ui_panel_frame;   // and one of layer 100's stretched panels (the multiplayer menu's, the hub form's), 0 none
 extern volatile uint64_t g_town_ns;  // (hle/quickhunt.c: when a town's walking-around update last ran)
 static bool ui_title_pass;  // this pass draws the title screen (its layout, layer 108 at the canvas centre, came first)
 static bool ui_frontend_pass;  // this pass draws a front-end screen (Main Menu, Character Select: its 16:9 backdrop, layer
@@ -4142,6 +4143,12 @@ typedef struct {
 #define PIPEREC_MAGIC 0x31504950u  // "PIP1"
 #define PIPECACHE_PATH "cache/pipelines.bin"
 static FILE *pipecache_f;
+// (1.0.2) pipelines.bin only grows (a record for every new pipeline of every run) and all of it is built at the start:
+// at most PIPECACHE_KEEP records are kept, the newest (the file's last); the older ones are let go and the file written
+// again without them (a pipeline of theirs is made again, and recorded again, when a draw needs it). The players' logs
+// so far had 167 to 2,039: nothing changes for them. The MH4U port's list reached 25,000 on an Adreno 610, whose driver
+// keeps two memory map entries a pipeline: 50,000 of them, and the device was lost.
+#define PIPECACHE_KEEP 16384
 
 static void build_pipeline(void *arg);
 static void prewarm_pipelines(Prog *p) {
@@ -4175,6 +4182,12 @@ static void pipecache_init(const CacheHeader *hdr) {
         fh.stamp == hash_words(hdr->stamp, (uint64_t[]){sizeof(PipeRec)}, 8)) {
         good = (long)sizeof fh;
         PipeRec r;
+        // (1.0.2) the records past PIPECACHE_KEEP, the oldest, are skipped and dropped from the file below
+        long total = 0;
+        while (fread(&r, sizeof r, 1, f) == 1 && r.magic == PIPEREC_MAGIC && r.k.ncolor <= 8) total++;
+        const long skip = total > PIPECACHE_KEEP ? total - PIPECACHE_KEEP : 0;
+        good = (long)sizeof fh + skip * (long)sizeof r;
+        fseek(f, good, SEEK_SET);
         while (fread(&r, sizeof r, 1, f) == 1 && r.magic == PIPEREC_MAGIC && r.k.ncolor <= 8) {
             good = ftell(f);
             Prog **c = progcache_slot(r.ck, false);
@@ -4189,6 +4202,18 @@ static void pipecache_init(const CacheHeader *hdr) {
             (*c)->prewarm = pp;
             n++;
         }
+        if (skip) {  // (the kept records moved to the front: the file is the header and them)
+            const long first = (long)sizeof fh, kept = good - first - skip * (long)sizeof r;
+            char *buf = kept > 0 ? malloc((size_t)kept) : NULL;
+            if (buf && fseek(f, first + skip * (long)sizeof r, SEEK_SET) == 0 && fread(buf, (size_t)kept, 1, f) == 1 &&
+                fseek(f, first, SEEK_SET) == 0 && fwrite(buf, (size_t)kept, 1, f) == 1) {
+                good = first + kept;
+                LOG("[vk] pipeline cache: the %ld oldest of %ld records let go (%d kept at most)\n", skip, total,
+                    PIPECACHE_KEEP);
+            }
+            free(buf);
+        }
+        fflush(f);
         fseek(f, good, SEEK_SET);
         if (ftruncate(fileno(f), good)) {}
     } else {
@@ -4844,6 +4869,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 // default while they show; the item bar, the Hunter Arts and the target camera answer a finger
                 // (runtime/touch.cpp), moved or not
                 bool hunt_hud = !ui_results_pass && !ui_results_last && !ui_loading_pass && !ui_title_pass && !ui_meownster_pass;
+                bool town = plat_now_ns() - g_town_ns < 500000000ull;  // (a town's walking-around update just now: no hunt)
                 int part = -1;              // (HP_*)
                 bool part_nearest = false;  // (a piece of the status in none of its parts' regions: the nearest's)
                 bool part_touch = false;    // (a finger works it there: the item bar itself, not its ammo list)
@@ -4922,7 +4948,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     } else if (fabsf(pos_z - 100.0f) < 0.5f) {
                         // (a window on this layer, the multiplayer menu or the hub's form: a stretched panel, which the
                         // HUD's parts here never are, in a hunt: the touch controls' menu detection)
-                        if (fabsf(m[0]) > 2.0f && fabsf(m[5]) > 2.0f) ui_menu_drawn();
+                        if (fabsf(m[0]) > 2.0f && fabsf(m[5]) > 2.0f) ui_menu_drawn(), ui_panel_frame = g_present_count;
                         // 100.0: Hunter Arts HUD and bottom right prompts (y > 600) -> Bottom anchor
                         // Target cam selector (right edge, y 42..82: x > 1000, y < 360) -> Top anchor, so it stays by the minimap.
                         // (Windows centered on this layer, x 640, must stay one piece: they keep the Bottom anchor.)
@@ -4946,9 +4972,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         // y 192..522), keep the middle 16:9 too: Right, at 21:9 / Edges they sat right of the middle (GU#219;
                         // RG406V, Edges at 1600:720: 128 of the canvas's units). A town's prompts at the bottom right (x 1102..,
                         // y 640..) stay at the edge; a hunt's pieces (no town's update just now) as before
-                        else if (!ui_meownster_pass && pos_x < 1000.0f && pos_y >= 10.0f && pos_y < 600.0f &&
-                                 plat_now_ns() - g_town_ns < 500000000ull)
+                        else if (!ui_meownster_pass && town && pos_y >= 10.0f && pos_y <= 712.0f && !(pos_x >= 1090.0f && pos_y >= 530.0f)) {
                             anchor = ANCHOR_CENTER;
+                            if (pos_x >= 1000.0f && pos_y < 600.0f && ui_panel_frame && g_present_count - ui_panel_frame <= 2)
+                                vanchor = V_BOTTOM;  // (a stretched panel's window: its right part as its left, one piece)
+                        }
                         // Touch controls (runtime/touch.cpp): the hunt's Hunter Arts panels (x 726..842, y 560..720: up
                         // to three rows) to the top right, the target camera's icons (target_piece) left of them
                         // (not a stretched panel: the multiplayer menu's, the hub form's). Not below the canvas: a
@@ -4959,12 +4987,12 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         bool flat = !(fabsf(m[0]) > 2.0f && fabsf(m[5]) > 2.0f);
                         bool arts_box = pos_x >= 700.0f && pos_x <= 900.0f;
                         bool arts_label = pos_x >= 640.0f && pos_x < 700.0f && arts_row_has(pos_y);
-                        if (hunt_hud && flat && (arts_box || arts_label) && pos_y > 560.0f && pos_y < 720.0f &&
+                        if (hunt_hud && !town && flat && (arts_box || arts_label) && pos_y > 560.0f && pos_y < 720.0f &&
                             hud_accept(HP_ARTS, pos_z, pos_x, pos_y)) {
                             part = HP_ARTS, part_touch = true;
                             if (arts_box) arts_row_note(pos_y);
                             if (prof == HUD_TOUCH) vanchor = V_TOP;
-                        } else if (hunt_hud && target_piece(pos_x, pos_y) && hud_accept(HP_TARGET, pos_z, pos_x, pos_y)) {
+                        } else if (hunt_hud && !town && target_piece(pos_x, pos_y) && hud_accept(HP_TARGET, pos_z, pos_x, pos_y)) {
                             part = HP_TARGET, part_touch = true;
                         }
                     } else if (fabsf(pos_z - 103.0f) < 0.5f) {
@@ -5027,6 +5055,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         if (pos_x <= 430.0f) anchor = ANCHOR_LEFT;
                         else if (pos_x >= 650.0f) anchor = ANCHOR_RIGHT;
                         else anchor = ANCHOR_CENTER;
+                        // (1.0.2) In a hunt, the middle of the screen keeps the middle: the mounting gauge, one bar across
+                        // x 640 (its pieces about x 540..745, y 517), was split by place with Edges / 21:9, its monster's end
+                        // past x 650 at the right edge and the rest in the middle (GU#219, GU#261)
+                        if (hunt_hud && !town && pos_x > 430.0f && pos_x < 850.0f && pos_y >= 400.0f && pos_y <= 620.0f)
+                            anchor = ANCHOR_CENTER;
                         vanchor = pos_y < 240.0f ? V_TOP : pos_y > 480.0f ? V_BOTTOM : V_CENTER;
                         // 99.0: the results screen's rule between its rows (y 266) is drawn here, beside rows of layer 100 that sit
                         // Bottom: no center band, or the line cuts through the numbers.
