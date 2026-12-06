@@ -1,7 +1,8 @@
 // ---- iOS memory: start-up profile, memory-warning relief and footprint log (included by darwin.c)
 //
-// Written for the iOS port. It does not touch the renderer: it sets environment variables the runtime already reads,
-// listens to the system's memory warnings and logs what the process holds.
+// Written for the iOS port. It sets environment variables the runtime already reads (the renderer's staging trim,
+// nvn/vulkan/exec.c, is one: it also hears the memory warnings through vk_memory_warning), listens to the system's
+// memory warnings and logs what the process holds.
 //   MHGU_IOS_MEM_PROFILE=off   keep the runtime's own defaults (for A/B measurements)
 //   MHGU_IOS_MEM_LOG=<s>       seconds between [ios-mem] lines (default 30; 0: none)
 //   Documents/ios_env.txt      NAME=value lines read at start-up (MHGU_* and MVK_CONFIG_* only; # starts a comment)
@@ -62,6 +63,8 @@ static void ios_memory_profile(uint64_t ram_bytes) {
     ios_env_default("MHGU_VK_RESERVE_MB", "0");
     ios_env_default("MHGU_VK_STAGING", "0");
     ios_env_default("MHGU_VK_SPARE_CHUNK", "0");
+    // The staging ring gives a chunk back after 8 s idle (2 s when memory runs short): exec.c, as on Android phones.
+    ios_env_default("MHGU_VK_STAGING_TRIM", "1");
     // Only matters in IOS_WRITE_WATCH=1 builds (without write tracking there is no vertex cache); else 384 MB.
     ios_env_default("MHGU_VK_VC_MB", ram_bytes < (5ull << 30) ? "192" : "256");
     // MoltenVK keeps each shader's MSL source for a pipeline cache this port never writes out: keep it zlib'd.
@@ -77,6 +80,13 @@ static void ios_memory_profile(uint64_t ram_bytes) {
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <UIKit/UIKit.h>
+
+// nvn/vulkan/exec.c (built with MHGU_IOS, as this file is): the staging ring gives idle memory back sooner.
+#ifndef MHGU_NULL_BACKEND
+extern void vk_memory_warning(void);
+#else
+static void vk_memory_warning(void) {}  // (NULL_GPU=1 builds have no renderer)
+#endif
 
 // Runs first of all, before Foundation or MoltenVK read the environment: plain C only.
 static void ios_memory_apply_environment(void) {
@@ -158,6 +168,7 @@ static void ios_memory_start(void) {
     if (g_mem_pressure) {
         dispatch_source_set_event_handler(g_mem_pressure, ^{
             const bool critical = dispatch_source_get_data(g_mem_pressure) & DISPATCH_MEMORYPRESSURE_CRITICAL;
+            vk_memory_warning();
             ios_memory_relieve(critical ? "memory pressure critical" : "memory pressure warning");
         });
         dispatch_resume(g_mem_pressure);
@@ -168,6 +179,7 @@ static void ios_memory_start(void) {
     [center addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil
                     usingBlock:^(NSNotification *note) {
         (void)note;
+        vk_memory_warning();
         dispatch_async(g_mem_queue, ^{ ios_memory_relieve("didReceiveMemoryWarning"); });
     }];
     [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
