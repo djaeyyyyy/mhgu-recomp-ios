@@ -61,7 +61,7 @@ void vk_lock(void) {
         pthread_mutex_unlock(&g_vk_mutex);
         for (;;) sleep(3600);  // (not pause(): mingw-w64 has no pause, sleep is in both unistd.h)
     }
-    if (g_vk_owner != pthread_self()) g_vk_owner = pthread_self();  // (re-entry by the holder: leave it recorded)
+    if (!pthread_equal(g_vk_owner, pthread_self())) g_vk_owner = pthread_self();  // (re-entry by the holder: leave it recorded)
 }
 
 void vk_unlock(void) { pthread_mutex_unlock(&g_vk_mutex); }
@@ -1659,7 +1659,6 @@ static bool frame_begin(void) {
                                 .framebuffer = sc_fb[cur_frame.image], .renderArea = {{0, 0}, sc_phys},
                                 .clearValueCount = 1, .pClearValues = &black};
     vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
-    vk_lost_window_pass(sc_phys.width, sc_phys.height, g_vk.sc_format);  // (the device-lost report names it)
     VkViewport vp = {0, 0, (float)sc_phys.width, (float)sc_phys.height, 0, 1};
     VkRect2D sc = {{0, 0}, sc_phys};
     vkCmdSetViewport(cb, 0, 1, &vp);
@@ -1836,7 +1835,6 @@ void backend_present(NvnTexture *t) {
     extern void vk_color_fill_flush(TexBackend *b);
     vk_color_fill_flush(NULL);  // (MHGU_PERF_HUDSTART_FUSE, MHGU_PERF_FXAA_COPYDRAW: a picture still to be drawn, now)
     if (g_fsr_on) t = vk_fsr_present(t);  // FSR: its output-size picture with the HUD (fsr.c)
-    else vk_ps1_present(t);               // (the PS1 filter's 15-bit colour without FSR: ps1.c)
     g_last_picture = t;
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
@@ -1856,7 +1854,7 @@ void backend_present(NvnTexture *t) {
         if (vh > wh) vh = wh, vw = wh * a;
         vk_present_draw(vk_cmd(), b, (float)((ww - vw) / 2), (float)((wh - vh) / 2), (float)vw, (float)vh);
         OverlayTarget ot = {g_vk.inst, g_vk.phys, g_vk.dev, g_vk.qfam, g_vk.queue, g_vk.pcache, sc_pass,
-                            g_vk.sc_extent.width, g_vk.sc_extent.height, sc_turn, overlay_hdr_paper()};
+                            g_vk.sc_extent.width, g_vk.sc_extent.height, sc_turn};
         overlay_draw(vk_cmd(), &ot);  // (Forge plugins' ImGui overlay, over the game: runtime/overlay.cpp)
         char path[300];
         extern char g_shot_request[256];  // (runtime/host_input.c: MHGU_CONTROL "shot <name>")
@@ -1945,7 +1943,7 @@ bool vk_present_again(void) {
         void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh);  // (exec.c)
         vk_present_draw(vk_cmd(), b, (float)((ww - vw) / 2), (float)((wh - vh) / 2), (float)vw, (float)vh);
         OverlayTarget ot = {g_vk.inst, g_vk.phys, g_vk.dev, g_vk.qfam, g_vk.queue, g_vk.pcache, sc_pass,
-                            g_vk.sc_extent.width, g_vk.sc_extent.height, sc_turn, overlay_hdr_paper()};
+                            g_vk.sc_extent.width, g_vk.sc_extent.height, sc_turn};
         overlay_draw(vk_cmd(), &ot);
         frame_end(NULL, false);
     } else {
@@ -1986,7 +1984,7 @@ void vk_shaders_init(void);
 void vk_exit_begin(void) {
     exiting = true;
     vk_exit_thread = pthread_self();
-    if (g_vk.dev && g_vk_owner != pthread_self()) {  // (inside a submission already: the holder is us, don't self-lock)
+    if (g_vk.dev && !pthread_equal(g_vk_owner, pthread_self())) {  // (inside a submission already: the holder is us, don't self-lock)
         pthread_mutex_lock(&g_vk_mutex);
         pthread_mutex_unlock(&g_vk_mutex);
     }
