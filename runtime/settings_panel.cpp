@@ -1,6 +1,7 @@
 #include "settings_panel.h"
 #include "config.h"
 #include "colour_filter.h"
+#include "vignette.h"
 #include "menu_confirm.h"
 #include "settings_locale.h"
 #include "settings_icons.h"
@@ -939,9 +940,14 @@ bool equal(const Config &a, const Config &b) {
     SAME(render_h);
     SAME(render_scale);
     SAME(low_end);
+    SAME(lowend_hud);
     SAME(shadows);
     SAME(bloom);
     SAME(grass);
+    SAME(near_leaves);
+    SAME(vignette);            // (v11)
+    SAME(dof);                 // (v11)
+    SAME(weapon_tree_reveal);  // (v11)
     SAME(effects);
     SAME(reverb);
     SAME(rec_audio);
@@ -969,6 +975,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(face_buttons);
     SAME(ldn_port);
     SAME(sync_small_monsters);
+    SAME(mods_warning);    // (1.1: Multiplayer, Warn about mods)
     SAME(play_with_mhxx);  // (1.0.2.6: Multiplayer, Play with MHXX players)
     SAME(bonus_content);
     SAME(flex_cancel);  // (Gameplay > Comforts)
@@ -1003,6 +1010,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(touch_camera);
     SAME(touch_cam_smooth);
     SAME(camera_shake);
+    SAME(stick_deadzone);
     SAME(touch_opacity);
     SAME(aspect_ratio);
     SAME(fov);
@@ -1019,6 +1027,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(gyro_sensitivity);
     SAME(mouse_menus);
     SAME(show_stats);
+    SAME(stats_size);
     SAME(pause_background);
     SAME(pause_menu);
     SAME(button_icons);
@@ -2916,6 +2925,14 @@ void rows_controls_55(std::vector<Row> &r) {
 }
 void reset_controls_55() { s.draft.camera_shake = config_defaults().camera_shake; }
 MENU_ENTRY("controls", 55, rows_controls_55, reset_controls_55);
+// (1.1, A4) a controller's sticks' dead zone, as the MHXX, MH4U and MH3U ports' row (pad.dead, Deadzone)
+void rows_controls_57(std::vector<Row> &r) {
+    number(r, "pad.dead", "Stick dead zone", &s.draft.stick_deadzone, 0, 30, 2, ini("Deadzone"));
+    r.back().value = fmt("%d%%", s.draft.stick_deadzone);
+    r.back().help = tr("How far a stick has to move before it counts. More if your controller's sticks drift; less to feel the smallest movement.");
+}
+void reset_controls_57() { s.draft.stick_deadzone = config_defaults().stick_deadzone; }
+MENU_ENTRY("controls", 57, rows_controls_57, reset_controls_57);
 void rows_controls_60(std::vector<Row> &r) {
 #ifdef __ANDROID__
     add_bool(r, "lock.on", "Lock-on", &s.draft.lock_on, ini("LockOn"));  // (the MH4U port's name)
@@ -3074,14 +3091,14 @@ void rows_graphics_10(std::vector<Row> &r) {
                 d.render_scale = std::min(d.render_scale, scale);
                 d.fps = std::min(d.fps, LOW_END_FPS);
                 d.shadows = 0;
-                d.bloom = 0;
+                d.bloom = d.dof = 0;
                 if (v >= LOW_END_TOASTER) d.reverb = 0, d.grass = 0;
                 else if (was >= LOW_END_TOASTER) d.reverb = 1, d.grass = 1;
             } else {
                 if (d.render_scale <= LOW_END_SCALE) d.render_scale = 100;
                 if (d.fps == LOW_END_FPS) d.fps = 60;
                 d.shadows = 1;
-                d.bloom = 1;
+                d.bloom = d.dof = 1;
                 d.reverb = 1;
                 if (was >= LOW_END_TOASTER) d.grass = 1;  // (only Toaster and Brick turn the grass off: On leaves it as set)
             }
@@ -3103,14 +3120,14 @@ void rows_graphics_10(std::vector<Row> &r) {
                 int scale = v == LOW_END_BRICK ? brick : v == LOW_END_TOASTER ? toaster : on;
                 if (was >= LOW_END_TOASTER && (d.render_scale == had || old)) d.render_scale = scale;  // (back to On or Toaster)
                 d.render_scale = std::min(d.render_scale, scale);
-                d.bloom = 0;
+                d.bloom = d.dof = 0;
                 if (v >= LOW_END_TOASTER) {
                     d.fps = std::min(d.fps, LOW_END_FPS);
                     d.shadows = 0;
                 }
             } else {
                 if (old || d.render_scale == had) d.render_scale = 100;
-                d.bloom = 1;
+                d.bloom = d.dof = 1;
             }
             if ((was >= LOW_END_TOASTER && v < LOW_END_TOASTER) || (old && !v)) {
                 if (d.fps == LOW_END_FPS) d.fps = 60;
@@ -3122,13 +3139,39 @@ void rows_graphics_10(std::vector<Row> &r) {
         ini("LowEnd"));
 #ifdef __ANDROID__
     r.back().help = tr("For weak phones: turns off bloom, depth of field and shadows, uses lighter textures and keeps the HUD sharp over a smaller 3D picture. It also sets the 3D resolution and the frame rate, and you can change all of them. Toaster: everything for speed and the battery before looks: 25%, 30 FPS, no reverb or grass, and a lighter HUD and textures still. Brick, for very weak phones: all of Toaster's, 15%, and the textures of the 3D world in big sharp squares (less to read from memory), which looks like a game of the late 90s.");
+    // (fix1208, #mh-bug-reports "gama baja rinde menos que normal": an Adreno 613 with a 2460x1080 screen waited 18-23 ms a
+    // frame for its GPU with the HUD at the screen's size, 0.6-12 with Toaster's smaller one) Low-end mode's HUD: its size,
+    // the player's choice (config.c lowend_hud); a start-up setting. Shown with Low-end mode On only: Toaster and Brick keep
+    // theirs at 540 lines, which 720 doesn't lower, and With3D there is the player's choice too
+    if (c.low_end) {
+        add_choice(r, "lowendhud", en_es("Low-end HUD", "HUD de gama baja"),
+                   c.lowend_hud < 0 || c.lowend_hud > LOWEND_HUD_3D ? 0 : c.lowend_hud,
+                   {en_es("Screen (sharp)", "Pantalla (nítido)"), en_es("720 lines", "720 líneas"),
+                    en_es("With the 3D", "Con el 3D")},
+                   [](int v) { s.draft.lowend_hud = v; }, ini("LowEndHUD"));
+        r.back().help = en_es(
+            "How sharp the HUD and the text are in Low-end mode when the 3D resolution is below 100%. Screen (sharp): drawn "
+            "at the screen's own size over the smaller 3D picture, as before. 720 lines: drawn at most 720 lines tall, "
+            "lighter on a weak GPU with a big screen. With the 3D: drawn in the 3D picture itself, as without Low-end mode: "
+            "the lightest, with softer text. On some weak GPUs with a big screen (an Adreno 613 at 2460x1080) the sharp HUD "
+            "costs more than Low-end mode saves; try 720 lines or With the 3D there. Needs a restart.",
+            "Qué tan nítidos son el HUD y los textos en el modo gama baja cuando la resolución 3D está por debajo de 100%. "
+            "Pantalla (nítido): se dibujan al tamaño de la pantalla encima de la imagen 3D más chica, como siempre. 720 "
+            "líneas: se dibujan a 720 líneas de alto como mucho, más liviano en una GPU débil con pantalla grande. Con el "
+            "3D: se dibujan dentro de la imagen 3D, como sin el modo gama baja: lo más liviano, con textos más suaves. En "
+            "algunas GPU débiles con pantalla grande (una Adreno 613 a 2460x1080) el HUD nítido cuesta más de lo que ahorra "
+            "el modo gama baja; ahí probá 720 líneas o Con el 3D. Necesita reiniciar.");
+    }
 #else  // (a PC's GPU takes the game's textures as they are: none smaller, nvn/vulkan/textures.c; config.c turns MSAA and FSR off,
        // and with Toaster FXAA. The switch sets RenderScale for the Resolution the draft has, once: config.c ignores
        // RenderScale with a RenderResolution of its own)
     r.back().help = tr("For a weak GPU, such as integrated graphics: it sets the 3D resolution to about 720 lines for the screen resolution you have now (66% at 1080p, 50% at 1440p, 33% at 4K; with Render resolution on Auto), keeps the HUD and the text sharp, and turns off bloom, depth of field, MSAA and FSR. The frame rate, shadows, FXAA, texture filtering and reverb stay as they are. Toaster, for the weakest: about 540 lines, 30 FPS, no shadows or FXAA, and cheaper texture filtering. Brick, for the very weakest: all of Toaster's, about 360 lines, and the textures of the 3D world in big sharp squares (less to read from memory), which looks like a game of the late 90s. You can change the 3D resolution, the frame rate, shadows and bloom afterwards.");
 #endif
 }
-void reset_graphics_10() { s.draft.low_end = config_defaults().low_end; }
+void reset_graphics_10() {
+    s.draft.low_end = config_defaults().low_end;
+    s.draft.lowend_hud = config_defaults().lowend_hud;
+}
 MENU_ENTRY("graphics", 10, rows_graphics_10, reset_graphics_10);
 void rows_graphics_20(std::vector<Row> &r) {
     Config &c = s.draft;
@@ -3172,6 +3215,40 @@ void rows_graphics_20(std::vector<Row> &r) {
 }
 void reset_graphics_20() { s.draft.fps = config_defaults().fps; s.draft.town_fps_saver = config_defaults().town_fps_saver; }
 MENU_ENTRY("graphics", 20, rows_graphics_20, reset_graphics_20);
+// (v11, B8: the suggestion "Extended heat limits"; the MH4U port's the same row and texts) Heat limit, by the frame rate:
+// Normal as it comes; High for a device with a fan (a gaming handheld), with its warning. heat_limit.txt (config.h
+// config_heat_high), written at once (the builder's screen writes it too): the game keeps the frames before the heat
+// (platform.h perf_set_high_heat) and the phone build allows more heat (the app's BuilderService, HeatLimit.java)
+#ifdef __ANDROID__
+int s_heat_high = -1;  // (the file as last read or written: -1 not read yet)
+void rows_graphics_22(std::vector<Row> &r) {
+    if (s_heat_high < 0) s_heat_high = config_heat_high();
+    add_choice(r, "heat", en_es("Heat limit", "Límite de calor"), s_heat_high,
+               {en_es("Normal", "Normal"), en_es("High (fan)", "Alto (ventilador)")}, [](int v) {
+                   if (config_heat_high_store(v == 1)) s_heat_high = v == 1, perf_set_high_heat(s_heat_high);
+               });
+    r.back().title = en_es("Heat limit", "Límite de calor");
+    r.back().warn = s_heat_high == 1;
+    r.back().help = en_es(
+        "How much heat the game and the code library's build allow before they ease off. Normal, as it comes: for phones. "
+        "High: only for devices with a fan, such as gaming handhelds. The game keeps the frames before the heat (no "
+        "power-saving cores, the clocks raised sooner), and the build keeps all its compilers while the device is only warm "
+        "and pauses with the battery at 52 \xC2\xB0" "C instead of 47 \xC2\xB0" "C. It applies at once. The builder's screen "
+        "has the same switch.",
+        "Cuánto calor aceptan el juego y la creación de la librería de código antes de aflojar. Normal, como viene: para "
+        "teléfonos. Alto: solo para equipos con ventilador, como las consolas portátiles. El juego pone los cuadros antes que "
+        "el calor (sin núcleos de ahorro, los relojes suben antes), y la creación sigue con todos sus compiladores mientras "
+        "el equipo solo está tibio y se pausa con la batería a 52 \xC2\xB0" "C en vez de 47 \xC2\xB0" "C. Se aplica al "
+        "momento. La pantalla de creación tiene el mismo interruptor.");
+    if (s_heat_high == 1)
+        note(r, "heat.risk", en_es("Only with a fan. On a phone without one it can get too hot and drain the battery faster; at your own risk.",
+                                   "Solo con ventilador. En un teléfono sin uno puede calentarse demasiado y gastar la batería más rápido; bajo tu responsabilidad."));
+}
+void reset_graphics_22() {
+    if (config_heat_high_store(0)) s_heat_high = 0, perf_set_high_heat(0);
+}
+MENU_ENTRY("graphics", 22, rows_graphics_22, reset_graphics_22);
+#endif
 void rows_graphics_30(std::vector<Row> &r) { scale_row(r); }
 // (a desktop's: while its Render resolution is Auto)
 void reset_graphics_30() {
@@ -3191,12 +3268,12 @@ MENU_ENTRY("graphics", 30, rows_graphics_30, reset_graphics_30);
 // picture for it at the start (config.c fsr1_hud): there, changing to or from FSR 1 needs a restart (the row's *)
 void rows_graphics_35(std::vector<Row> &r) {
     add_choice(r, "upscale", en_es("Upscale filter", "Filtro de escalado"), s.draft.upscale_sharp,
-               {en_es("Smooth", "Suave"), en_es("Sharp (nearest)", "Nítido (vecino más cercano)"), "FSR 1"},
+               {en_es("Smooth", "Suave"), en_es("Sharp (nearest)", "Nítido (vecino más cercano)"), "FSR 1", "SGSR 1"},
                [](int v) { s.draft.upscale_sharp = v; }, ini("UpscaleFilter"));
     Row &row = r.back();
 #ifdef __ANDROID__
     if (!s.draft.low_end && !s.draft.fsr)
-        row.cold = s.draft.upscale_sharp == UPSCALE_FSR1 || s.saved.upscale_sharp == UPSCALE_FSR1;
+        row.cold = UPSCALE_REBUILDS(s.draft.upscale_sharp) || UPSCALE_REBUILDS(s.saved.upscale_sharp);  // (v11: SGSR 1 too)
 #endif
     // (the 3D resolution's row isn't there either: FSRQuality sets the size. Where FSR can't run, g_fsr_unavailable, its
     // quality's size is scaled up plainly, and this filter does it: fsr.c plain_fallback)
@@ -3215,7 +3292,9 @@ void rows_graphics_35(std::vector<Row> &r) {
         "MSAA, FXAA, the Colour page, HDR and frame generation. FSR 1 (AMD FidelityFX Super Resolution 1) rebuilds the "
         "edges as it scales up and then sharpens them: clearer than Smooth and with no blocks. With it the HUD and the "
         "text are drawn sharp over the 3D picture at the screen's size, which costs some GPU (about 1 ms a frame on a "
-        "weak phone); without Low-end mode, changing to or from it needs a restart. Not used over the PS1 filter.",
+        "weak phone); without Low-end mode, changing to or from it needs a restart. SGSR 1 (Snapdragon Game Super "
+        "Resolution 1) does the same in a single pass, made for Adreno GPUs: lighter than FSR 1, and it works on any GPU. "
+        "Not used over the PS1 filter.",
         "Cómo se agranda la imagen 3D hasta la pantalla cuando la resolución 3D está por debajo de 100%. "
         "Suave mezcla sus píxeles: más suave, como antes. Nítido (vecino más cercano) hace de cada "
         "uno de sus píxeles un bloque nítido de la pantalla: definido, pero en bloques; se ve más parejo a "
@@ -3227,7 +3306,8 @@ void rows_graphics_35(std::vector<Row> &r) {
         "reconstruye los bordes al agrandar y después los afila: más claro que Suave y sin bloques. Con él, el HUD y "
         "los textos se dibujan nítidos encima de la imagen 3D al tamaño de la pantalla, lo que cuesta algo de GPU "
         "(alrededor de 1 ms por cuadro en un teléfono débil); sin el modo gama baja, cambiar a FSR 1 o volver de él "
-        "necesita reiniciar. No se usa con el filtro PS1.");
+        "necesita reiniciar. SGSR 1 (Snapdragon Game Super Resolution 1) hace lo mismo en una sola pasada, pensado para "
+        "las GPU Adreno: más liviano que FSR 1, y anda en cualquier GPU. No se usa con el filtro PS1.");
 #else
     row.help = en_es(
         "How the 3D picture is scaled up to the screen when it is smaller (3D resolution below 100%, or a Custom render "
@@ -3237,7 +3317,8 @@ void rows_graphics_35(std::vector<Row> &r) {
         "are part of the picture and get the same filter). Not used with FSR, which rebuilds the picture itself. It costs "
         "next to nothing, and works with MSAA, FXAA, the Colour page, HDR and frame generation. FSR 1 (AMD FidelityFX "
         "Super Resolution 1) rebuilds the edges as it scales up and then sharpens them: clearer than Smooth and with no "
-        "blocks, for a little GPU. Not used over the PS1 filter.",
+        "blocks, for a little GPU. SGSR 1 (Snapdragon Game Super Resolution 1): the same in a single pass, lighter. Not "
+        "used over the PS1 filter.",
         "Cómo se agranda la imagen 3D hasta la pantalla cuando es más chica (resolución 3D por debajo de "
         "100%, o una resolución de renderizado Personalizada menor que la de la pantalla). Suave mezcla sus "
         "píxeles: más suave, como antes. Nítido (vecino más cercano) hace de cada uno de sus "
@@ -3247,8 +3328,17 @@ void rows_graphics_35(std::vector<Row> &r) {
         "se usa con FSR, que reconstruye la imagen él mismo. Casi no cuesta nada y funciona con MSAA, FXAA, la "
         "página Color, HDR y la generación de cuadros. FSR 1 (AMD FidelityFX Super Resolution 1) reconstruye los "
         "bordes al agrandar y después los afila: más claro que Suave y sin bloques, por un poco de GPU. No se usa "
-        "con el filtro PS1.");
+        "con el filtro PS1. SGSR 1 (Snapdragon Game Super Resolution 1): lo mismo en una sola pasada, más liviano.");
 #endif
+    if (s.draft.upscale_sharp == UPSCALE_SGSR1 && row.enabled) {  // (v11: SGSR 1's edge sharpness, 1 + it: the same key)
+        number(r, "upscale.fsr1sharp", en_es("SGSR 1 sharpness", "Nitidez de SGSR 1"), &s.draft.fsr1_sharpness,
+               lo("FSR1Sharpness"), hi("FSR1Sharpness"), .05f, ini("FSR1Sharpness"));
+        r.back().value = std::to_string((int)std::lround(s.draft.fsr1_sharpness * 100)) + " %";
+        r.back().help = en_es("How much SGSR 1 sharpens the edges as it scales the 3D picture up: 0% the least, 100% its own "
+                              "most. Live.",
+                              "Cuánto afila SGSR 1 los bordes al agrandar la imagen 3D: 0% lo menos, 100% su máximo. Se ve al "
+                              "momento.");
+    }
     if (s.draft.upscale_sharp == UPSCALE_FSR1 && row.enabled) {  // (FSR 1's RCAS: FSR's Sharpness's numbers)
         number(r, "upscale.fsr1sharp", en_es("FSR 1 sharpness", "Nitidez de FSR 1"), &s.draft.fsr1_sharpness,
                lo("FSR1Sharpness"), hi("FSR1Sharpness"), .05f, ini("FSR1Sharpness"));
@@ -3294,6 +3384,12 @@ MENU_ENTRY("graphics", 40, rows_graphics_40, reset_graphics_40);
 void rows_graphics_50(std::vector<Row> &r) { add_bool(r, "grass", "Grass", &s.draft.grass, ini("Grass")); }
 void reset_graphics_50() { s.draft.grass = config_defaults().grass; }
 MENU_ENTRY("graphics", 50, rows_graphics_50, reset_graphics_50);
+// (fix1208) [Performance] NearLeaves: the see-through plants at the camera fade away (nvn/vulkan/exec.c near_fs)
+void rows_graphics_55(std::vector<Row> &r) {
+    add_bool(r, "nearleaves", "Fade leaves at the camera", &s.draft.near_leaves, ini("NearLeaves"));
+}
+void reset_graphics_55() { s.draft.near_leaves = config_defaults().near_leaves; }
+MENU_ENTRY("graphics", 55, rows_graphics_55, reset_graphics_55);
 void rows_graphics_60(std::vector<Row> &r) {
     number(r, "volume", "Volume", &s.draft.volume, (int)lo("Volume"), (int)hi("Volume"), 1, ini("Volume"));
     r.back().value = std::to_string(s.draft.volume) + "%";
@@ -3308,8 +3404,20 @@ void rows_graphics_screen_85(std::vector<Row> &r) {
                [](int v) { s.draft.show_stats = v; }, ini("ShowStats"));
     r.back().help = tr("Basic: frames per second, frame time, the longest frame and the GPU's temperature. Full adds a line on the GPU (use, temperature, clock, video memory) and one on the CPU (the game's use and memory, the CPU's clock, the time the game's and the render threads take per frame). The CPU's temperature is not shown: Windows lets no program read it without installing a driver.");
 #endif
+    if (s.draft.show_stats) {  // (fix1208: its size, as the damage numbers'; the file keeps 0 Medium, 1 Small, 2 Large)
+        static const int SIZE_OF_CHOICE[] = {1, 0, 2};
+        const int size = s.draft.stats_size == 1 ? 0 : s.draft.stats_size == 2 ? 2 : 1;
+        add_choice(r, "stats.size", en_es("FPS counter size", "Tamaño del contador de FPS"), size,
+                   {en_es("Small", "Chico"), en_es("Medium", "Mediano"), en_es("Large", "Grande")},
+                   [](int v) { s.draft.stats_size = SIZE_OF_CHOICE[std::clamp(v, 0, 2)]; }, ini("StatsSize"));
+        r.back().help = en_es("How big the FPS counter is on the screen. The HUD editor moves it.",
+                              "Qué tan grande se ve el contador de FPS en la pantalla. El editor del HUD lo mueve.");
+    }
 }
-void reset_graphics_screen_85() { s.draft.show_stats = config_defaults().show_stats; }
+void reset_graphics_screen_85() {
+    s.draft.show_stats = config_defaults().show_stats;
+    s.draft.stats_size = config_defaults().stats_size;
+}
 MENU_ENTRY("graphics/screen", 85, rows_graphics_screen_85, reset_graphics_screen_85);  // (the FPS counter: with the HUD, where the editor moves it)
 // Graphics & Audio > Picture and sound. (None of these with Low-end mode: config.c. fxaa, FXAA's rows: a desktop's
 // Low-end mode keeps them, only Toaster's turns FXAA off. The anti-aliasing rows while FSR runs: FSR at the next start
@@ -3349,13 +3457,15 @@ bool shown_graphics_picture_5() { return s.draft.fsr || g_config.fsr; }
 MENU_ENTRY("graphics/picture", 5, rows_graphics_picture_5, {}, shown_graphics_picture_5);
 #ifndef MHGU_IOS
 void rows_graphics_picture_10(std::vector<Row> &r) {
-    add_bool(r, "bloom", "Bloom and depth of field", &s.draft.bloom, ini("Bloom"));
+    // (v11, B4: as the MH4U, MH3U and MHXX ports, two rows; nvn/vulkan/exec.c lowend_skipped)
+    add_bool(r, "bloom", "Bloom", &s.draft.bloom, ini("Bloom"));
+    add_bool(r, "dof", en_es("Depth of field", "Profundidad de campo"), &s.draft.dof, ini("DepthOfField"));
     if (s.draft.fsr && !s.draft.low_end) {  // (FSR finds the start of the HUD from these passes: lowend_skipped)
         r.back().enabled = false;
         r.back().value = tr("On (FSR)");
     }
 }
-void reset_graphics_picture_10() { s.draft.bloom = config_defaults().bloom; }
+void reset_graphics_picture_10() { s.draft.bloom = config_defaults().bloom, s.draft.dof = config_defaults().dof; }
 MENU_ENTRY("graphics/picture", 10, rows_graphics_picture_10, reset_graphics_picture_10);
 #endif
 void rows_graphics_picture_20(std::vector<Row> &r) {
@@ -3511,6 +3621,7 @@ void colour_draft_reset() {
     Config &c = s.draft;
     c.colour_hue = c.colour_temperature = c.colour_tint = c.colour_brightness = c.colour_contrast = c.colour_saturation =
         c.colour_gamma = 0;
+    c.vignette = 0;  // (v11)
 }
 void rows_graphics_colour_10(std::vector<Row> &r) {
     Config &c = s.draft;
@@ -3529,7 +3640,12 @@ void rows_graphics_colour_10(std::vector<Row> &r) {
                   "More vivid (+) or paler (-) colours; -100 is black and white.");
     colour_number(r, "colour.gamma", "Gamma", &c.colour_gamma, "Gamma", COLOUR_MAX, "",
                   "Brightens (+) or darkens (-) the middle tones and leaves black and white where they are: to see into a dark cave without washing the picture out.");
-    action(r, "colour.reset", tr("Reset colour"), []() { colour_draft_reset(); }, !colour_draft_neutral());
+    // (v11, B6) the vignette: the picture's corners darker (runtime/vignette.h), 0 off as it comes; as the MH4U port's row
+    number(r, "colour.vignette", en_es("Vignette", "Viñeta"), &c.vignette, 0, (int)VIGNETTE_MAX, 5, ini("Vignette"));
+    r.back().value = c.vignette ? std::to_string(c.vignette) : std::string(en_es("Off", "Desactivada"));
+    r.back().help = en_es("Darkens the corners and the edges of the picture, as a camera's lens does, to draw the eye to the middle. 0: off. The game's HUD is part of that picture, so its corners darken a little too; the touch controls and this menu don't.",
+                          "Oscurece las esquinas y los bordes de la imagen, como el lente de una cámara, para llevar la vista al centro. 0: desactivada. El HUD del juego es parte de esa imagen, así que sus esquinas también se oscurecen un poco; los controles táctiles y este menú no.");
+    action(r, "colour.reset", tr("Reset colour"), []() { colour_draft_reset(); }, !colour_draft_neutral() || c.vignette != 0);
     r.back().help = tr("Puts every colour control back to 0: the picture exactly as the game draws it.");
 }
 void reset_graphics_colour_10() { colour_draft_reset(); }
@@ -4028,6 +4144,20 @@ void reset_hunt_aids() {
     c.monster_bars = f.monster_bars;
 }
 MENU_ENTRY("graphics/screen", 95, hunt_aids_rows, reset_hunt_aids);
+// (v11, D4: the suggestion "Weapon tree tweak"; the MH4U port's the same row) the weapon tree's next upgrades named instead
+// of "?", off as it comes (the series hides them on purpose): [Hunting Aids] WeaponTreeReveal, weapon_tree_view.h Build
+void tree_reveal_rows(std::vector<Row> &r) {
+    add_bool(r, "hunt.treereveal", en_es("Weapon tree: show what's ahead", "Árbol de armas: mostrar lo que sigue"),
+             &s.draft.weapon_tree_reveal, ini("WeaponTreeReveal"));
+    r.back().help = en_es(
+        "In the weapon tree (the Smithy's button), every upgrade of the line shows with its name, stats and materials, "
+        "instead of only the next step as \"?\". Off: as the series does it, the upgrades you haven't reached hidden.",
+        "En el árbol de armas (el botón de la Herrería), cada mejora de la línea se ve con su nombre, sus datos y sus "
+        "materiales, en vez de solo el paso siguiente como \"?\". Apagado: como lo hace la saga, las mejoras a las que no "
+        "llegaste, ocultas.");
+}
+void reset_tree_reveal() { s.draft.weapon_tree_reveal = config_defaults().weapon_tree_reveal; }
+MENU_ENTRY("graphics/screen", 96, tree_reveal_rows, reset_tree_reveal);  // (v11: after the hunting aids, in their section)
 // Graphics & Audio > Advanced
 #ifdef __ANDROID__
 void rows_graphics_advanced_20(std::vector<Row> &r) {  // (an Adreno on a Vulkan 1.1 driver: device.c msaa_floor)
@@ -4200,9 +4330,18 @@ void rows_multiplayer_10(std::vector<Row> &r) {
     server_row(r);
     key_row(r);
     hub_check(r);
+    // (1.1) the notice about mods on, before going online (the card's, mods_frame)
+    add_bool(r, "mods.warn", en_es("Warn about mods", "Avisar de los mods"), &s.draft.mods_warning);
+    r.back().help = en_es("Once a session, as the game first reaches the hub server, a notice names the mods and cheats on (the "
+                          "other hunters in the hub see what they change) and can turn the cheats off at once. It never stops "
+                          "you from going online.",
+                          "Una vez por sesión, cuando el juego llega por primera vez al servidor de salas, un aviso nombra los "
+                          "mods y trucos activos (los demás cazadores de la sala ven lo que cambian) y puede apagar los trucos "
+                          "ahí mismo. Nunca te impide entrar en línea.");
 }
 void reset_multiplayer_10() {
     Config f = config_defaults(), &c = s.draft;
+    c.mods_warning = f.mods_warning;
     SDL_strlcpy(c.ldn_server, f.ldn_server, sizeof c.ldn_server);
     SDL_strlcpy(c.ldn_key, f.ldn_key, sizeof c.ldn_key);
 }
@@ -4596,12 +4735,29 @@ std::vector<Row> page_rows(const std::string &id) {
     }
     return r;
 }
+// (1.1) Whether a page holds options of its own: a row that sets one (not an action, a link to a page or a heading), or
+// an entry that puts some back (its pages' too). System > Game code is a single action, Your game and DLC and event
+// quests are actions too: nothing there to save or to reset, and the controller's Save row there was greyed for good
+// (the Anbernic, v11-telefono)
+bool page_has_options(const std::string &id, const std::vector<Row> &rows) {
+    for (const Row &row : rows)
+        if (!row.action && !row.header)
+            return true;
+    for (const MenuEntry &e : menu_entries())
+        if (e.reset && in_page(e.page, id))  // (shown or not: Reset puts it back all the same, reset_section)
+            return true;
+    return false;
+}
 std::vector<Row> main_rows() {
     const std::string id = current_page();
     std::vector<Row> r = page_rows(id);
-    if (!touch_ui() || SDL_HasGamepad())  // (a finger has the header's Save; a controller can't reach that one)
+    const bool options = page_has_options(id, r);
+    // (a finger has the header's Save; a controller can't reach that one. Not on a page with nothing of its own to save:
+    // what other pages changed is saved there by the header's Save, the controller's top button or Ctrl+S, page_keys,
+    // and asked about on the way out)
+    if ((!touch_ui() || SDL_HasGamepad()) && options)
         action(r, "save", tr("Save"), []() { s.command = Command::Save; }, dirty());
-    if (s.page != ABOUT_PAGE)  // (Credits & Licenses: nothing to reset)
+    if (s.page != ABOUT_PAGE && options)  // (Credits & Licenses, and a page of actions alone: nothing to reset)
         action(r, "reset", tr(s.view == View::Page ? "Reset this page" : "Reset this section"), [id]() {
             s.reset_at = id;
             push(View::Reset, "dialog.cancel");
@@ -4672,22 +4828,22 @@ const char *const TB_TITLES[TB_COUNT] = {"Attacks (A / X)", "Evade (B)", "Guard 
                                          "Menu pad", "Run with the stick", "Keep guarding while sliding", "Lock-on button", "Floating stick",
                                          "L and R in menus", "D-pad in menus", "Hunter Arts with a controller",
                                          "Long press hides the controls", "Slide between buttons: both pressed",
-                                         "Camera on the right half only", "Map button", "Weapon tree button"};
+                                         "Camera on the right half only", "Map button", "Weapon tree button", "Hunter Arts buttons", "Auto-run button"};
 const char *const TB_KEYS[TB_COUNT] = {"ShowAttacks", "ShowDodge", "ShowGuard", "ShowSheathe", "ShowPlus", "ShowMinus", "ShowDpad",
                                        "ShowL", "ShowZL", "ShowZR", "ShowL3", "ShowR3", "ShowStick", "ShowRanged", "ShowFire",
                                        "ShowSecond", "ShowAim", "ShowRangedSpecial", "ShowAmmo", "ShowItemArrows", "ShowMenuZL",
                                        "ShowMenuZR", "ShowMenuPad", "StickRun", "GuardSlide", "ShowLockOn", "FloatingStick",
                                        "ShowMenuLR", "DpadInMenus", "ArtsWithController", "HoldToHide", "SlideBoth",
-                                       "CameraRightHalf", "ShowMapButton", "ShowWeaponTree"};
+                                       "CameraRightHalf", "ShowMapButton", "ShowWeaponTree", "ShowArtButtons", "AutoRunButton"};
 // (their rows' order: each way of a button by it - keeping the guard by Guard, the run and the floating stick by the stick,
 // the D-pad in menus by the D-pad -, the menu pad before the tabs that go with it; the Hunter Arts' taps with a controller
 // last, a controller's way. The floating stick and the Arts' taps have rows of their own elsewhere: tb_elsewhere)
 const int TB_ORDER[TB_COUNT] = {TB_ATTACKS, TB_DODGE, TB_GUARD, TB_GUARD_SLIDE, TB_SLIDE_BOTH, TB_SHEATHE, TB_PLUS, TB_MINUS, TB_DPAD,
                                 TB_DPAD_MENUS, TB_L, TB_ZL, TB_LOCKON, TB_MAP_BUTTON, TB_WEAPON_TREE, TB_ZR, TB_L3, TB_R3, TB_STICK,
-                                TB_FLOAT_STICK, TB_STICK_RUN,
+                                TB_FLOAT_STICK, TB_STICK_RUN, TB_RUN_BUTTON,
                                 TB_RANGED, TB_FIRE, TB_SECOND, TB_AIM, TB_RSPECIAL, TB_AMMO, TB_ITEM_ARROWS, TB_MENU_PAD, TB_MENU_LR,
-                                TB_MENU_ZL, TB_MENU_ZR, TB_ARTS_PAD, TB_HOLD_HIDE, TB_CAM_RIGHT};
-static_assert(TB_COUNT == 35, "TB_ORDER: a place for each of the touch settings");
+                                TB_MENU_ZL, TB_MENU_ZR, TB_ART_BUTTONS, TB_ARTS_PAD, TB_HOLD_HIDE, TB_CAM_RIGHT};
+static_assert(TB_COUNT == 37, "TB_ORDER: a place for each of the touch settings");
 int s_combo;  // the combined button being edited
 // (S2) Combined button k in the lists: the first six always, then each one used (its buttons, its controller button or
 // key) and the one after the last used, up to TOUCH_COMBOS: the rest start empty and out of the way
@@ -4776,6 +4932,12 @@ void touch_button_rows(std::vector<Row> &r) {
 int s_profile = 1;        // the slot View::ProfileSlot shows
 std::string s_prof_arm;   // the row tapped once that a second tap confirms ("" none)
 std::string s_prof_said;  // what the last action did (a note under the rows)
+// (1.1, A10) a slot's title: "Profile 3", or with the name the player gave it, "Profile 3: Bow"
+std::string profile_title(int n) {
+    char name[64];
+    touch_profile_name(n, name, sizeof name);
+    return name[0] ? fmt("Profile %d: %s", n, name) : fmt("Profile %d", n);
+}
 std::string profile_what(int n) {
     int kind = touch_profile_kind(n);
     std::string t = tr(kind < 0 ? "Empty" : kind == 1 ? "Emulator style" : "Ours");
@@ -4788,6 +4950,8 @@ std::string profile_what(int n) {
 void button_images_row(std::vector<Row> &r) {
     action(r, "touch.images", tr("Button images"), []() { ui_request_pictures(); });
     r.back().help = tr("Copy pictures of your own (PNG, JPG or WebP) to put on the touch controls, then pick one in the layout editor with Picture: it is drawn instead of the control, as it is (its transparent parts stay clear), and darker while pressed. What you add is your own responsibility.");
+    r.back().help += "\n\n";
+    r.back().help += tr("Sets to share: a picture named after a button goes on it by itself when you add it, and the Add pictures screen adds a whole folder at once. The name is the button's, as the editor's Picture window says: attack.png, dodge.png, guard.png, sheathe.png, stick.png, stick_knob.png, menupad.png, ml.png, combo1.png... With a weapon in front, it shows only with that weapon in hand: gs, ls, sns, db, hammer, hh, lance, gl, sa, cb, ig, lbg, hbg, bow, prowler (bow-fire.png, gs-attack.png). Export a profile to share it with its pictures.");
 }
 void control_profile_row(std::vector<Row> &r) {
     action(r, "touch.profiles", tr("Control profiles"), []() {
@@ -4795,12 +4959,14 @@ void control_profile_row(std::vector<Row> &r) {
         push(View::Profiles, "pf.1");
     });
     int n = touch_profile_active(), kind = touch_profile_kind(n);
-    r.back().value = fmt(kind == 1 ? "Profile %d: emulator style" : "Profile %d: ours", n);
+    char name[64];
+    touch_profile_name(n, name, sizeof name);  // (1.1, A10: a named one by its name)
+    r.back().value = name[0] ? fmt("Profile %d: %s", n, name) : fmt(kind == 1 ? "Profile %d: emulator style" : "Profile %d: ours", n);
     r.back().help = tr("Ten slots, each a whole layout of the touch controls and the HUD: the port's own or an emulator-style one. Use one, save the one you play with in another, or edit it. A design by tabarong.");
 }
 void profile_rows(std::vector<Row> &r) {
     for (int n = 1; n <= 10; n++) {
-        action(r, "pf." + std::to_string(n), fmt("Profile %d", n), [n]() {
+        action(r, "pf." + std::to_string(n), profile_title(n), [n]() {
             s_profile = n, s_prof_arm.clear(), s_prof_said.clear();
             push(View::ProfileSlot, "ps.use");
         });
@@ -4816,6 +4982,23 @@ void profile_slot_rows(std::vector<Row> &r) {
     int n = s_profile, active = touch_profile_active(), kind = touch_profile_kind(n);
     bool used = kind >= 0, in_use = n == active;
     note(r, "ps.what", profile_what(n));
+    {  // (1.1, A10) its name: the keyboard, the name written into its file at once
+        char name[64];
+        touch_profile_name(n, name, sizeof name);
+        std::string now = name;
+        action(r, "ps.name", tr("Name"), [n, now]() {
+            keyboard(tr("Profile name"), now, 31, [n](const std::string &typed, std::string &error) {
+                if (touch_profile_set_name(n, typed.c_str())) {
+                    s_prof_said = tr("Named");
+                    return true;
+                }
+                error = tr("It couldn't be done. Is the save folder there?");
+                return false;
+            });
+        }, used);
+        r.back().value = now.empty() ? std::string(tr("No name")) : now;
+        r.back().help = tr("A name of your own for this profile, shown in the list (Bow, Lance, Emulator...).");
+    }
     // (an action that replaces or empties a slot: a first tap arms it, its title says to tap again)
     auto armed = [&r](const char *id, const char *title, const char *again, bool ask, std::function<bool()> fn,
                       const char *done) {
@@ -5255,8 +5438,12 @@ struct PhoneHelp {
     const char *key, *en, *es;
 };
 const PhoneHelp PHONE_HELP[] = {
-    {"ShowWeaponTree", "The port's own button, in the Smithy while it shows a weapon (Forge, Upgrade): a tap opens that weapon's tree, with what you have and wear, the weapons before it and the next ones as ?. The right stick's click opens it too. Move it or make it bigger with Customize controls and HUD.",
-     "Un botón propio del port, en la herrería mientras muestra un arma (Forjar, Mejorar): un toque abre el árbol de esa arma, con las que tienes y la equipada, las anteriores y las siguientes como ?. El clic de la palanca derecha también lo abre. Muévelo o agrándalo con Personalizar controles y HUD."},  // (1.0.2)
+    {"AutoRunButton", "With Run with the stick on: its small circle with a padlock shown as a button of its own whenever you can run, above the stick or where you put it in Customize controls and HUD. A tap and the hunter runs forward by itself, steered with the camera; another tap, the stick, drawing the weapon or a menu end it.",
+     "Con Correr con la palanca activado: su circulito con candado se ve como un botón propio siempre que puedas correr, arriba de la palanca o donde lo pongas en Personalizar controles y HUD. Un toque y el cazador corre solo hacia adelante, guiado con la cámara; otro toque, la palanca, desenvainar o un menú lo terminan."},
+    {"ShowArtButtons", "Buttons of their own for your Hunter Arts in a quest (1, 2, 3, as many as you have): a tap performs that art as a tap on its row of the HUD's panel does, with the controls of your Control Type. Move them or make them bigger in Customize controls and HUD; the panel still shows how full each one is.",
+     "Botones propios para tus Artes de caza en una misión (1, 2, 3, tantos como tengas): un toque hace esa arte como un toque en su fila del panel del HUD, con los controles de tu Tipo de control. Muévelos o agrándalos en Personalizar controles y HUD; el panel sigue mostrando cuánto está cargada cada una."},
+    {"ShowWeaponTree", "The port's own button, in the Smithy while it shows a weapon (Forge, Upgrade): a tap opens that weapon's tree, with what you have and wear, the weapons before it and the next ones as ?. The right stick's click opens it too; off, the click is the game's (and a mod's). Move it or make it bigger with Customize controls and HUD.",
+     "Un botón propio del port, en la herrería mientras muestra un arma (Forjar, Mejorar): un toque abre el árbol de esa arma, con las que tienes y la equipada, las anteriores y las siguientes como ?. El clic de la palanca derecha también lo abre; apagado, el clic queda para el juego (y sus mods). Muévelo o agrándalo con Personalizar controles y HUD."},  // (1.0.2)
     {"RenderScale", "The size of the 3D picture against the screen's. Lower runs faster and looks softer.",
      "El tamaño de la imagen 3D respecto de la pantalla. Más bajo corre más rápido y se ve más suave."},
     {"ShowMenuPad", "While a menu of the game's is open, a small pad shows that moves its cursor, with the page buttons above it (L and R, or ZL and ZR if the game's options turn pages with them). The movement stick keeps walking and the other buttons stay where they are; where the hunter can't walk (a town's item box, a shop) it moves the cursor too. If the pad covers a combined button, move it with Customize controls and HUD. Off: no pad in the menus; a drag on the screen moves their cursor, and the movement stick where the hunter doesn't walk (a shop, the item box; in a hunt it walks).",
@@ -5265,8 +5452,10 @@ const PhoneHelp PHONE_HELP[] = {
      "Con el pad de menú, una pestaña ZL sobre la de la izquierda (L si el juego pasa páginas con ZL y ZR). Algunos menús la usan para cambiar de sección o ver más información: la caja de objetos, la herrería."},
     {"ShowMenuZR", "With the menu pad, a ZR tab above its right one (R when the game turns pages with ZL and ZR). Some menus use it to change sections or show more information: the item box, the smithy.",
      "Con el pad de menú, una pestaña ZR sobre la de la derecha (R si el juego pasa páginas con ZL y ZR). Algunos menús la usan para cambiar de sección o ver más información: la caja de objetos, la herrería."},
-    {"Bloom", "The glow around lights and the blur of what is far away. Off: faster on a weak phone. Low-end mode turns it off.",
-     "El resplandor alrededor de las luces y el desenfoque de lo lejano. Apagado: más rápido en un teléfono débil. El modo gama baja lo apaga."},
+    {"Bloom", "The glow around lights. Off: a little faster on a weak phone; with Depth of field off too, the passes both share are left out, faster still. Low-end mode turns it off.",
+     "El resplandor alrededor de las luces. Apagado: un poco más rápido en un teléfono débil; con Profundidad de campo apagada también, se saltan las pasadas que comparten, más rápido todavía. El modo gama baja lo apaga."},
+    {"DepthOfField", "The blur of what is far away and out of focus. Off: everything sharp, and a little faster on a weak phone; with Bloom off too, faster still. Low-end mode turns it off.",
+     "El desenfoque de lo lejano y fuera de foco. Apagado: todo nítido, y un poco más rápido en un teléfono débil; con Bloom apagado también, más rápido todavía. El modo gama baja lo apaga."},
     {"Reverb", "The echo of caves and rooms. Off: the sound is dry, and a weak phone's processor does less.",
      "El eco de cuevas y salas. Apagada: el sonido queda seco y el procesador de un teléfono débil trabaja menos."},
     {"ScreenRecording", "The phone's screen recorder records the game's sound too. The sound goes through the phone's usual path instead of its fastest one, so it may come a little later. From the next start.",
@@ -5277,8 +5466,10 @@ const PhoneHelp PHONE_HELP[] = {
      "Las sombras de cazadores, monstruos y escenario. Apagadas: un poco más rápido en un teléfono débil."},
     {"Grass", "The grass fields of the maps, as the tall grass of the Marshland's area 8. Off: faster where there is a lot of it on a weak phone. The plants that are part of a map's ground stay.",
      "Los pastizales de los mapas, como el pasto alto de la zona 8 del Pantano. Apagado: más rápido donde hay mucho, en un teléfono débil. Las plantas que son parte del suelo del mapa quedan."},
-    {"AdrenoFix", "Some Adreno drivers repeat the 3D picture in a grid at a low 3D resolution: Auto keeps 2x MSAA there. If the picture looks dark or flickers, or for more speed, choose Off.",
-     "Algunos drivers de Adreno repiten la imagen 3D en grilla con una resolución 3D baja: Auto deja MSAA 2x en ese caso. Si la imagen se ve oscura o parpadea, o para ganar velocidad, elige Off."},
+    {"NearLeaves", "Leaves, ferns and grass right in front of the camera fade away and are not drawn there: with the camera inside a bush, layers of leaves no longer cover the screen and slow the game down. Off: drawn as always.",
+     "Las hojas, los helechos y el pasto justo delante de la cámara se desvanecen y no se dibujan ahí: con la cámara metida en un arbusto, las capas de hojas ya no tapan la pantalla ni hacen ir lento el juego. Apagado: se dibujan como siempre."},
+    {"AdrenoFix", "Some Adreno drivers repeat the 3D picture in a grid at a low 3D resolution: Auto keeps 2x MSAA there. With an older system driver (Vulkan below 1.1.128) Auto also draws the 3D picture at least 720 lines tall, as below that whole frames come out in one colour. If the picture looks dark or flickers, or for more speed, choose Off.",
+     "Algunos drivers de Adreno repiten la imagen 3D en grilla con una resolución 3D baja: Auto deja MSAA 2x en ese caso. Con un driver del sistema más viejo (Vulkan anterior a 1.1.128), Auto además dibuja la imagen 3D con 720 líneas como mínimo, porque por debajo salen cuadros enteros de un solo color. Si la imagen se ve oscura o parpadea, o para ganar velocidad, elige Off."},
     {"LockOn", "Tap the Lock-on button on the screen (a controller: click the right stick; hold it with Control Type 3, where the click changes the target) and the camera keeps turning to the monster, the one the Target Cam chose or the nearest large one, until you tap it again. The target button changes the monster. Bows and bowguns fire at it from a normal stance; your own aim, crouching fire and the styles' moves are left to you. Turning the camera yourself pauses it for a moment.",
      "Toca el botón Fijar objetivo en la pantalla (un mando: aprieta la palanca derecha; mantenla apretada con el Tipo de control 3, donde el clic cambia el objetivo) y la cámara sigue girando hacia el monstruo, el que eligió la cámara objetivo o el grande más cercano, hasta que lo vuelvas a tocar. El botón de objetivo cambia el monstruo. Arcos y ballestas disparan hacia él desde la postura normal; tu propio apuntado, el fuego agachado y los movimientos de los estilos quedan en tus manos. Girar la cámara tú mismo la pausa un momento."},
     {"ShowLockOn", "The port's own button, not one of the game's: a tap locks the camera on the monster and it keeps turning to it; another tap lets go. The target button changes the monster. It lights up while the lock-on is on, and shows while Lock-on is on in Controls.",
@@ -6601,7 +6792,7 @@ float chat_solid(int which) { return chat::opacity(which) / 100.f; }
 // (the window's background: the chat's options page at least as solid as the window came, so it reads whatever it is set to)
 float chat_window_solid() { return chat_options() ? std::max(.6f, chat_solid(chat::OPACITY_WINDOW)) : chat_solid(chat::OPACITY_WINDOW); }  // (1.0.2: the chat's options, 0 to 1)
 struct ChatDrag {
-    int mode = 0;            // 1: moved by its header, 2: sized by its corner
+    int mode = 0;            // 1: moved by its header, 2: sized by its right corner, 3: by its left one
     ImVec2 grab, pos, size;  // where the finger landed, and the window then
     ImVec2 now_pos, now_size;
     bool moved = false;
@@ -6670,34 +6861,51 @@ void chat_window_rect(const ImGuiViewport *vp, ImVec2 *at, ImVec2 *size) {
         size->y = std::max(H * .2f, keyboard_top(vp) - vp->WorkPos.y - H * .01f);
     }
 }
-// Its header (but its buttons) moves it, its corner sizes it: where the finger has it until it lets go, then kept. The
-// corner's grip drawn as three short rules, as a window's
+// Its header (but its buttons) moves it, either bottom corner sizes it (1.1: both corners, each a thumb's square - CHAT_GRIP
+// of the screen's height at least - where a press is the grip's, not a tap of the row or a drag of the lines under it): where
+// the finger has it until it lets go, then kept. Each corner's grip drawn as three short rules, as a window's; the left one
+// keeps the window's right edge where it was
+const float CHAT_GRIP = .12f;
 void chat_window_handles(ImGuiWindow *win, const ImGuiViewport *vp, const ImRect &header, float frame, float line, const Look &k,
                          bool busy) {
     ImDrawList *dl = win->DrawList;
-    const float H = vp->WorkSize.y, g = std::max(.05f * H, line * 10);
-    const ImVec2 c(win->Pos.x + win->Size.x - frame - line, win->Pos.y + win->Size.y - frame - line);
-    const ImRect corner(c.x - g * 1.25f, c.y - g * 1.25f, c.x + frame + line, c.y + frame + line);  // (a thumb's room)
-    chat_claim(corner);  // (afloat: the grip is the window's)
+    const float H = vp->WorkSize.y, g = std::max(.065f * H, line * 12), t = std::max(CHAT_GRIP * H, g * 1.6f);
+    const float x0 = win->Pos.x, x1 = win->Pos.x + win->Size.x, y1 = win->Pos.y + win->Size.y, in = frame + line;
+    const ImRect right(x1 - t, y1 - t, x1 + frame, y1 + frame), left(x0 - frame, y1 - t, x0 + t, y1 + frame);
+    chat_claim(right);  // (afloat: the grips are the window's)
+    chat_claim(left);
     ChatDrag &d = g_chat_drag;
     ImGuiIO &io = ImGui::GetIO();
     if (!d.mode && !busy && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        d.mode = corner.Contains(io.MousePos) ? 2 : header.Contains(io.MousePos) ? 1 : 0;
+        d.mode = right.Contains(io.MousePos) ? 2 : left.Contains(io.MousePos) ? 3 : header.Contains(io.MousePos) ? 1 : 0;
         d.grab = io.MousePos, d.pos = d.now_pos = win->Pos, d.size = d.now_size = win->Size, d.moved = false;
+        if (d.mode >= 2) {  // (a grip's press: the row under it not tapped, the lines not dragged)
+            ImGui::ClearActiveID();
+            s.swallow = true;
+            s.drag = Drag();
+        }
     }
+    const float rule = std::max(1.5f, line * .8f);
     for (int i = 1; i <= 3; i++) {
         const float q = g * i / 3.f;
-        dl->AddLine(ImVec2(c.x - q, c.y), ImVec2(c.x, c.y - q), d.mode == 2 ? k.glow : fade(k.rule, .85f), std::max(1.5f, line * .8f));
+        dl->AddLine(ImVec2(x1 - in - q, y1 - in), ImVec2(x1 - in, y1 - in - q), d.mode == 2 ? k.glow : fade(k.rule, .85f), rule);
+        dl->AddLine(ImVec2(x0 + in + q, y1 - in), ImVec2(x0 + in, y1 - in - q), d.mode == 3 ? k.glow : fade(k.rule, .85f), rule);
     }
     if (!d.mode)
         return;
     const ImVec2 by(io.MousePos.x - d.grab.x, io.MousePos.y - d.grab.y);
-    if (d.mode == 1)
+    if (d.mode == 1) {
         d.now_pos = ImVec2(d.pos.x + by.x, d.pos.y + by.y);
-    else
+    } else if (d.mode == 2) {
         d.now_size = ImVec2(d.size.x + by.x, d.size.y + by.y);
+    } else {  // (the left corner: wider to the left, the right edge where it was)
+        const float edge = d.pos.x + d.size.x;
+        const float w = std::clamp(d.size.x - by.x, std::min(vp->WorkSize.x, CHAT_MIN_W * H), std::max(1.f, edge - vp->WorkPos.x));
+        d.now_size = ImVec2(w, d.size.y + by.y);
+        d.now_pos = ImVec2(edge - w, d.pos.y);
+    }
     chat_window_fit(vp, &d.now_pos, &d.now_size);
-    d.moved |= by.x * by.x + by.y * by.y > .0001f * H * H;  // (a tap on the header or the grip alone: nothing kept)
+    d.moved |= by.x * by.x + by.y * by.y > .0001f * H * H;  // (a tap on the header or a grip alone: nothing kept)
     if (ImGui::IsMouseDown(ImGuiMouseButton_Left))
         return;
     d.mode = 0;  // (let go: kept)
@@ -7455,7 +7663,7 @@ bool g_thanks_armed[IM_COUNTOF(THANKS_KEYS)];
 // over the game or the menu, and takes the input the same way. Closed, [Multiplayer] OnlineNoticeShown goes into the file
 // and what waited for it goes on (the game's search, which waits under it, finds the internet's hubs; a created hub is
 // listed; a check asks). MHGU_ONLINE_NOTICE=0 shows it once more in a test run, =1 never.
-enum class Card { Thanks, Online };
+enum class Card { Thanks, Online, Mods };
 std::atomic<Card> g_card{Card::Thanks};  // what the card open (or fading out) is
 std::atomic<bool> g_online_asked{false}, g_online_seen{false};
 std::mutex g_online_mu;
@@ -7532,6 +7740,111 @@ void online_then(const char *server, std::function<void()> fn) {
     g_online_then = std::move(fn);
 }
 bool thanks_fading(double now) { return g_thanks == Thanks::Done && g_thanks_shut >= 0 && now - g_thanks_shut < THANKS_OUT_S; }
+// (1.1) The same card, once a session, as the game first reaches a hub server (settings_panel_mods_online, from
+// runtime/net/ldn.c, after the notice about playing online): the mods the game loaded and the cheats on, by name - the
+// other hunters in the hub see what they change. Never a block: the game's search goes on under it. Two answers: Turn off
+// the cheats (every cheat but the master codes, at once, as the Cheats tab does) and Keep them; the mods load as the game
+// starts, so the card says where they are turned off (the Mods tab, for the next start). Nothing on, or [Multiplayer]
+// ModsWarning = Off (Multiplayer's Warn about mods): no card. The same in the MH4U, MH3U and MHXX ports, before a room is
+// joined or hosted
+std::atomic<bool> g_mods_asked{false}, g_mods_done{false};
+std::string g_mods_text;  // (what it says: the game's thread)
+bool g_mods_cheats = false;  // (cheats on: Turn off the cheats is offered)
+int g_mods_pick = 0, g_mods_buttons = 0;  // (the answer lit for the keys or a controller; how many there are)
+ImRect g_mods_rect[2];  // (the answers as last drawn: the mouse's and a finger's)
+std::string names_of(const std::vector<std::string> &v) {
+    std::string out;
+    for (size_t i = 0; i < v.size() && i < 3; i++) out += (i ? ", " : "") + v[i];
+    if (v.size() > 3) out += fmt(en_es(" and %d more", " y %d más"), (int)v.size() - 3);
+    return out;
+}
+// The card's text, false when nothing is on
+bool mods_on_text(std::string *text, bool *cheats) {
+    static ModEntry list[MODS_MAX];
+    std::vector<std::string> mods, on;
+    const int n = mods_installed(list, MODS_MAX);
+    for (int i = 0; i < n; i++)
+        if (mods_loaded(list[i].name)) mods.push_back(list[i].name);
+    for (int i = 0; i < cheats_count(); i++)
+        if (cheats_on(i) && !cheats_master(i) && !cheats_dropped(i)) on.push_back(cheats_name(i));
+    if (mods.empty() && on.empty())
+        return false;
+    *cheats = !on.empty();
+    std::string t;
+    if (!mods.empty()) t += fmt(en_es("Mods on (%d): %s. ", "Mods activos (%d): %s. "), (int)mods.size(), names_of(mods).c_str());
+    if (!on.empty()) t += fmt(en_es("Cheats on (%d): %s. ", "Trucos activos (%d): %s. "), (int)on.size(), names_of(on).c_str());
+    t += en_es("The other hunters in the hub see what they change. ", "Los demás cazadores de la sala ven lo que cambian. ");
+    if (!on.empty()) t += en_es("The cheats turn off here at once. ", "Los trucos se apagan acá mismo. ");
+    if (!mods.empty())
+        t += en_es("Mods load as the game starts: turn them off in the menu's Mods tab, for the next start. ",
+                   "Los mods se cargan al arrancar el juego: apágalos en la pestaña Mods del menú, para el próximo arranque. ");
+    t += en_es("(Multiplayer, Warn about mods: this notice off.)", "(Multijugador, Avisar de los mods: sin este aviso.)");
+    *text = t;
+    return true;
+}
+// Asked for: once nothing else is on the screen in its place (the credits, the thank-you, the notice about playing online)
+void mods_frame(double now) {
+    if (!g_mods_asked || g_mods_done || g_online_asked || g_thanks != Thanks::Done ||
+        (g_thanks_shut >= 0 && now - g_thanks_shut < THANKS_OUT_S) || g_credits_at < 0 || now - g_credits_at <= g_credits_shown)
+        return;
+    g_mods_asked = false;
+    g_mods_done = true;  // (once a session, whatever the answer)
+    std::string text;
+    bool cheats = false;
+    if (!config_editable().mods_warning || !mods_on_text(&text, &cheats)) {
+        fprintf(stderr, "[settings] going online: %s\n", config_editable().mods_warning ? "no mods or cheats on" : "ModsWarning = Off");
+        return;
+    }
+    g_mods_text = text, g_mods_cheats = cheats, g_mods_pick = 0, g_mods_buttons = 0;
+    g_card = Card::Mods;
+    g_thanks = Thanks::Open;
+    g_thanks_at = now, g_thanks_shut = -1, g_thanks_arm = 1.0;
+    memset(g_thanks_armed, 0, sizeof g_thanks_armed);
+    fprintf(stderr, "[settings] the notice about mods before going online is open: %s\n", text.c_str());
+}
+// Its answer this frame: the answer's index (0 Turn off the cheats, 1 Keep them; with no cheats on, 0 Continue), or -1.
+// A press of the mouse or a finger lets go on an answer; the arrows or the d-pad light one, Enter / A takes it, Escape /
+// B / Back keeps them. Then every input of the frame is its own, as the thank-you's
+int mods_input(double t) {
+    const ImGuiIO &io = ImGui::GetIO();
+    const bool armed = t >= g_thanks_arm;
+    const int last = std::max(0, g_mods_buttons - 1);
+    int answer = -1;
+    if (armed && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+        for (int i = 0; i < g_mods_buttons; i++)
+            if (g_mods_rect[i].Contains(io.MousePos)) answer = i;
+    for (ImGuiKey k : {ImGuiKey_LeftArrow, ImGuiKey_UpArrow, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadLStickLeft})
+        if (ImGui::IsKeyPressed(k, false)) g_mods_pick = 0;
+    for (ImGuiKey k : {ImGuiKey_RightArrow, ImGuiKey_DownArrow, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadDpadDown, ImGuiKey_GamepadLStickRight})
+        if (ImGui::IsKeyPressed(k, false)) g_mods_pick = last;
+    if (armed) {
+        for (ImGuiKey k : {ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown})
+            if (ImGui::IsKeyPressed(k, false)) answer = std::min(g_mods_pick, last);
+        for (ImGuiKey k : {ImGuiKey_Escape, ImGuiKey_AppBack, ImGuiKey_GamepadFaceRight})
+            if (ImGui::IsKeyPressed(k, false)) answer = last;
+    }
+    for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; k++)
+        ImGui::SetKeyOwner((ImGuiKey)k, THANKS_OWNER, ImGuiInputFlags_LockThisFrame);
+    ImGuiContext &g = *ImGui::GetCurrentContext();
+    g.HoveredWindow = g.HoveredWindowUnderMovingWindow = nullptr;
+    g.IO.InputQueueCharacters.resize(0);
+    return answer;
+}
+// Turn off the cheats: every one but the master codes, at once (the game's next frame), kept so in cheats/_off.txt
+void mods_cheats_off() {
+    const int n = cheats_count();
+    std::vector<char> keep(n > 0 ? n : 1, 0);
+    for (int i = 0; i < n; i++) keep[i] = cheats_master(i) && cheats_on(i);
+    std::unique_ptr<bool[]> on(new bool[n > 0 ? n : 1]);
+    for (int i = 0; i < n; i++) on[i] = keep[i] != 0;
+    char error[256] = "";
+    const bool ok = cheats_set(on.get(), n, error, sizeof error);
+    fprintf(stderr, "[settings] going online: the cheats turned off (%s)\n", ok ? "done" : error);
+    overlay_notice(en_es("Cheats off", "Trucos apagados"),
+                   ok ? en_es("Every cheat is off now. Mods & Cheats turns them on again.",
+                              "Todos los trucos están apagados. Se vuelven a activar en Mods y trucos.")
+                      : error);
+}
 // [Application] ThanksShown into the file as it closes, with the settings as saved (those being edited in the menu are
 // saved or not later, as the player chooses): no Save needed, the rest of the file as it was
 void thanks_seen() {
@@ -7591,13 +7904,22 @@ void draw_thanks(float a, bool live, bool armed) {
     ImFont *font = ImGui::GetFont();
     const ImGuiIO &io = ImGui::GetIO();
     const bool online = g_card == Card::Online;  // (the notice about playing online: no signature)
+    const bool mods = g_card == Card::Mods;      // (1.1: the notice about mods on, before going online: two answers)
     std::string said;
     if (online) {
         std::lock_guard<std::mutex> l(g_online_mu);
         said = fmt(ONLINE_TEXT, g_online_server.c_str());
     }
-    const char *title = tr(online ? "Playing online" : "Thank you"), *text = online ? said.c_str() : tr(THANKS_TEXT);
-    const char *go = tr("Continue"), *name = "khorne-hub";
+    if (mods)
+        said = g_mods_text;
+    const char *title = mods ? en_es("Mods on", "Mods activos") : tr(online ? "Playing online" : "Thank you");
+    const char *text = online || mods ? said.c_str() : tr(THANKS_TEXT);
+    std::vector<const char *> answers;
+    if (mods && g_mods_cheats)
+        answers = {en_es("Turn off the cheats", "Apagar los trucos"), en_es("Keep them", "Seguir así")};
+    else
+        answers = {tr("Continue")};
+    const char *go = answers[0], *name = "khorne-hub";
     const bool glyph = has_em_dash();
     // (the text broken into lines at a width that reads well; all of it smaller where it still doesn't fit)
     float f = std::floor(std::clamp(vp->Size.y * .034f, 12.f, 44.f));
@@ -7631,13 +7953,15 @@ void draw_thanks(float a, bool live, bool armed) {
         for (const auto &r : rows)
             w = std::max(w, font->CalcTextSizeA(f, FLT_MAX, 0, r.first, r.second).x);
         bar = std::floor(f * .8f), space = font->CalcTextSizeA(f, FLT_MAX, 0, " ").x;
-        sw = online ? 0
+        sw = online || mods ? 0
              : glyph ? font->CalcTextSizeA(f, FLT_MAX, 0, thanks_signature()).x
                      : bar + space + font->CalcTextSizeA(f, FLT_MAX, 0, name).x;
         bh = std::floor(f * 2.3f);
         bw = std::floor(std::max(f * 8, font->CalcTextSizeA(f, FLT_MAX, 0, go).x + f * 3));
-        w = std::max({w, sw, bw});
-        h = tsz + gap * 3 + rows.size() * lead + (online ? 0 : gap * .25f + f) + gap * 2.5f + bh;
+        for (const char *a : answers)
+            bw = std::max(bw, std::floor(font->CalcTextSizeA(f, FLT_MAX, 0, a).x + f * 3));
+        w = std::max({w, sw, bw * answers.size() + gap * 2 * (answers.size() - 1)});
+        h = tsz + gap * 3 + rows.size() * lead + (online || mods ? 0 : gap * .25f + f) + gap * 2.5f + bh;
         const float room_w = vp->Size.x * .96f - pad * 2, room_h = vp->Size.y * .94f - pad * 2;
         if ((w <= room_w && h <= room_h) || f <= 10)
             break;
@@ -7681,7 +8005,7 @@ void draw_thanks(float a, bool live, bool armed) {
         text_at(f, ImVec2(std::floor(c.x - lw * .5f), y), fade(IM_COL32(242, 238, 232, 255), a), r.first, r.second);
         y += lead;
     }
-    if (!online) {  // (the signature at the text's right)
+    if (!online && !mods) {  // (the signature at the text's right)
         y += gap * .25f;
         const float x = std::floor(c.x + w * .5f - sw);
         if (glyph) {
@@ -7702,9 +8026,21 @@ void draw_thanks(float a, bool live, bool armed) {
     y += gap * 2.5f;
     // Continue: a plate as the menu's and the touch controls' buttons (dark, a bronze edge, a gold rule inside, gold
     // studs), dim until it takes answers, lit under the mouse pointer or a finger
-    const ImRect btn(ImVec2(std::floor(c.x - bw * .5f), std::floor(y)), ImVec2(std::floor(c.x + bw * .5f), std::floor(y + bh)));
+    // (1.1: the answers side by side, the first at the left; a key or a controller lights the one it picked)
+    const float row_w = bw * answers.size() + gap * 2 * (answers.size() - 1);
+    const bool keyed = overlay_last_input() == USED_KEYS || overlay_last_input() == USED_PAD;
+    if (mods)
+        g_mods_buttons = (int)answers.size();
+    for (size_t i = 0; i < answers.size(); i++) {
+    go = answers[i];
+    const float bx = std::floor(c.x - row_w * .5f + i * (bw + gap * 2));
+    const ImRect btn(ImVec2(bx, std::floor(y)), ImVec2(bx + bw, std::floor(y + bh)));
+    if (mods && i < IM_COUNTOF(g_mods_rect))
+        g_mods_rect[i] = btn;
+    const ImVec2 bc = btn.GetCenter();
     const bool over = live && armed && ImGui::IsMousePosValid(&io.MousePos) && btn.Contains(io.MousePos);
-    const bool lit = over && (io.MouseSource == ImGuiMouseSource_Mouse || io.MouseDown[0]);
+    const bool lit = (over && (io.MouseSource == ImGuiMouseSource_Mouse || io.MouseDown[0])) ||
+                     (live && armed && mods && keyed && (int)i == g_mods_pick);
     const float on = armed ? a : a * .45f;
     dl->AddRectFilled(ImVec2(btn.Min.x, btn.Min.y + line), ImVec2(btn.Max.x, btn.Max.y + line), fade(IM_COL32(0, 0, 0, 110), a));
     dl->AddRectFilled(btn.Min, btn.Max, fade(lit ? IM_COL32(92, 62, 22, 255) : IM_COL32(28, 20, 15, 235), a));
@@ -7718,8 +8054,9 @@ void draw_thanks(float a, bool live, bool armed) {
         dl->AddRect(ImVec2(btn.Min.x - line, btn.Min.y - line), ImVec2(btn.Max.x + line, btn.Max.y + line),
                     fade(IM_COL32(255, 214, 92, 255), a * .7f), 0, 0, line);
     const ImVec2 gs = font->CalcTextSizeA(f, FLT_MAX, 0, go);
-    text_at(f, ImVec2(std::floor(c.x - gs.x * .5f), std::floor(btn.GetCenter().y - gs.y * .5f)),
+    text_at(f, ImVec2(std::floor(bc.x - gs.x * .5f), std::floor(bc.y - gs.y * .5f)),
             fade(lit ? IM_COL32(255, 214, 92, 255) : IM_COL32(244, 232, 200, 255), on), go);
+    }
 }
 // On the screen: open, or fading out (draw_credits waits for it: never one on the other)
 bool thanks_on(double now) { return g_thanks == Thanks::Open || thanks_fading(now); }
@@ -7738,11 +8075,21 @@ void thanks_frame() {
     if (g_thanks == Thanks::Wait && g_credits_at >= 0 && now - g_credits_at > g_credits_shown + THANKS_AFTER_S)
         thanks_open(now, false);
     online_frame(now);
+    mods_frame(now);
     if (!thanks_on(now))
         return;
     bool live = g_thanks == Thanks::Open;
     const double t = now - g_thanks_at;
-    if (live && thanks_input(t)) {  // (closed: input is the game's, or the menu's, from the next frame on)
+    if (live && g_card == Card::Mods) {  // (1.1: the notice about mods, its two answers)
+        const int answer = mods_input(t);
+        if (answer >= 0) {
+            g_thanks = Thanks::Done, g_thanks_shut = now, live = false;
+            const bool off = g_mods_cheats && answer == 0;
+            fprintf(stderr, "[settings] the notice about mods was answered after %.1f s: %s\n", t, off ? "turn off the cheats" : "keep them");
+            if (off)
+                mods_cheats_off();
+        }
+    } else if (live && thanks_input(t)) {  // (closed: input is the game's, or the menu's, from the next frame on)
         g_thanks = Thanks::Done, g_thanks_shut = now, live = false;
         const bool online = g_card == Card::Online;
         fprintf(stderr, "[settings] the %s was closed after %.1f s\n", online ? "notice about playing online" : "thank-you", t);
@@ -7911,7 +8258,11 @@ bool settings_panel_credits_up(void) {
     // Licenses they need no more than their time: g_credits_asked stays set once asked, and kept frames coming for good)
     const double now = SDL_GetTicks() / 1000.0;
     credits_tapped(now);
-    return g_credits_at < 0 || now - g_credits_at <= g_credits_shown || thanks_up(now) || g_online_asked;
+    return g_credits_at < 0 || now - g_credits_at <= g_credits_shown || thanks_up(now) || g_online_asked || g_mods_asked;
+}
+void settings_panel_mods_online(void) {
+    if (!g_mods_done && !g_mods_asked.exchange(true))
+        fprintf(stderr, "[settings] a hub server reached: the mods on are looked at once this session\n");
 }
 void settings_panel_credits_tap(void) { g_credits_tap = true; }
 bool settings_panel_online_ok(const char *server) {

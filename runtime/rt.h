@@ -27,12 +27,15 @@
 #define TLS_BASE      0x03100000u   // thread local regions, 0x200 bytes per thread
 #define TLS_SIZE      0x00100000u
 #define PLUGIN_BASE   0x03200000u   // Forge plugins (runtime/forge.c): modules, then Forge's hook trampolines / stubs
-#define PLUGIN_END    0x03E00000u
-#define FORGE_TRAMP   0x03E00000u   // trampolines to hooked functions' original code (dispatch.c runs them)
-#define FORGE_STUBS   0x03F00000u   // ARM stubs Forge writes (interpreted)
-#define FORGE_END     0x04000000u
-#define HLE_HEAP      0x04000000u   // guest-visible memory owned by host code
-#define HLE_HEAP_SIZE 0x04000000u
+#define PLUGIN_END    0x04C00000u   // (26 MiB: 12 MiB until 1.1 left a 2.4 MB skin_loader.nro out of 21 plugins, Discord 1580423956983447622)
+#define FORGE_THUNKS  0x03200000u   // (1.1) its first 64 KiB: hook thunks where plugins were up to 1.0.2.7 (forge.c hooks_settle)
+#define FORGE_THUNKS_END 0x03210000u //   (the plugins themselves from here on)
+#define PLUGIN_LEGACY_END 0x03E00000u  // (the plugin region's end up to 1.0.2.7: plugins check a hook's jump against it)
+#define FORGE_TRAMP   0x04C00000u   // trampolines to hooked functions' original code (dispatch.c runs them)
+#define FORGE_STUBS   0x04D00000u   // ARM stubs Forge writes (interpreted)
+#define FORGE_END     0x04E00000u
+#define HLE_HEAP      0x04E00000u   // guest-visible memory owned by host code (to CODE_END; its use is logged every 4 MiB)
+#define HLE_HEAP_SIZE 0x03200000u
 #define CODE_END      0x08000000u
 #define HEAP_BASE     0x08000000u   // svcSetHeapSize
 #define HEAP_MAX      0xA0000000u   // 2.5 GB
@@ -40,6 +43,10 @@
 #define ALIAS_SIZE    0x28000000u
 #define STACK_BASE    0xD0000000u   // stack region (main thread stack, mapped thread stacks)
 #define STACK_SIZE    0x20000000u
+// (1.1) Forge plugins that no longer fit PLUGIN_BASE..PLUGIN_END (a moveset plugin takes about 3 MiB): 64 MiB more, above
+// the stacks, where nothing else is; the game never looks there (runtime/forge.c)
+#define PLUGIN2_BASE  0xF0000000u
+#define PLUGIN2_END   0xF4000000u
 #define GUEST_SPACE   0x100000000ull
 
 // ---- loader.c
