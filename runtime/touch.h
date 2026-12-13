@@ -119,9 +119,13 @@ bool touch_profile_clear(int n);
 // empty slot, the file not written)
 void touch_profile_name(int n, char *out, size_t size);
 bool touch_profile_set_name(int n, const char *name);
-// (1.1, A2) the aim's pitch turned by deg (a gun's or a bow's own aim: hle/mousecam.c aim_pitch takes it each update), for
+// (1.1, A2) the aim's pitch turned by deg (a gun's or a bow's own aim: hle/mousecam.c aim_turn takes it each update), for
 // the drag's and the gyro's up and down while it aims (host_input.c mouse_update)
 void touch_aim_pitch_add(float deg);
+// (next) a bow's or a bowgun's own aim turned right by deg (hle/weapon.c weapon_bow_aiming, weapon_gun_aiming:
+// hle/mousecam.c aim_turn takes it each update), for the drag's, the gyro's, the mouse's and the stick's across while
+// it aims (host_input.c)
+void touch_aim_yaw_add(float deg);
 // (1.0.2, S2) The combined buttons of the layout profile in use (k: 0 to TOUCH_COMBOS - 1): the game's buttons each presses
 // (any thread; config_combo_mask's bits), as text ("A+X", "" none), and changed at once, the layout in use and its
 // profile's file written (false: an editor open, or the profile's file not written: the save folder not reached)
@@ -142,6 +146,14 @@ bool touch_profile_export_app(int n);
 void touch_profile_import_wait(int n);
 void touch_profile_import_poll(void);
 bool touch_profile_said(char *out, size_t size);
+// (1.2) Control profiles of the other ports (MHXX, MH4U, MH3U) on this device (profile_port.h: the copies each one keeps
+// in Documents/<PORT>/profiles, the .zip files their Export made, khorne-ports' of 1.1): looked for again, how many; one's
+// line ("MHXX · Profile 2 · Bow") and folder; one imported into slot n, converted, its pictures too (IMPORT_*). A .zip of
+// another port's chosen with Import is converted as well. What had no equivalent here, touch_profile_said. The MHXX,
+// MH4U and MH3U ports' the same
+int touch_profile_find(void);
+void touch_profile_found(int i, char *title, size_t tsize, char *where, size_t wsize);
+int touch_profile_import_found(int n, int i);
 // (1.0.2, T18, GU#258) A Show row of the settings ([Touch] Show*, TB_*) with the emulator-style layout in use: whether its
 // button of that layout shows (1, 0; -1 not that layout, or a setting it has no button for), and shown or hidden there
 // at once, as its editor's Hide (the layout in use and its profile's file written; false: not that layout, an editor open)

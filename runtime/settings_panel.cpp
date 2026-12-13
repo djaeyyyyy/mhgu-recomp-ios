@@ -30,7 +30,10 @@
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
 #include <jni.h>  // (keyboard_top: the phone's keyboard's height, GameActivity.imeInsets)
+#elif defined(_WIN32)
+#include "pc_update.h"  // (1.2: the in-app update, settings_pc_update.inc)
 #endif
+#include <sstream>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -63,10 +66,12 @@ namespace {
 enum class View { Main, Page, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, Keybinds, TouchButtons,
                   ComboEdit, PadCapture, PadList, PadMap, ImportSave, Licenses, Remove, OpenSite, OpenDiscord, Profiles,
                   ProfileSlot,
+                  ProfileOther,  // (1.2: a profile of another port's into the slot: profile_other_rows)
                   ColourPreset,  // (a colour preset's page: Graphics & Audio > Colour > Preset n, 1.0.2)
                   Chat, Friends, ChatOn,  // (the chat's pages and its question: settings_chat.inc)
                   Verify,  // (Verify game files: runtime/verify.c)
-                  BuildCode };  // (a desktop's Build the game code: the game closes into its builder, runtime/pc_builder.c)
+                  BuildCode,  // (a desktop's Build the game code: the game closes into its builder, runtime/pc_builder.c)
+                  Update };  // (1.2, a desktop: System > Check now, the in-app update: settings_pc_update.inc)
 enum class Command { None, Save };
 struct Row {
     std::string id, title, value;
@@ -79,6 +84,7 @@ struct Row {
     std::string who;                       // (a note) a chat line's sender, over its text; who_mine: this player's
     bool who_mine = false;
     unsigned who_ink = 0;                  // (1.0.2) the sender's own colour (chat::name_ink); 0: the theme's
+    unsigned ink = 0;                      // (1.2, a note) its own colour (No limit's red); 0: the theme's
     std::function<void(float)> slide;      // (1.0.2, the phone) a number with a bar under it, progress its fill: a tap or
                                            // a drag on the bar sets it there (0 to 1), as - and + step it
     bool menu = false;                     // Confirm opens a dropdown of its choices
@@ -1045,7 +1051,7 @@ bool equal(const Config &a, const Config &b) {
     if (a.lock_on != b.lock_on)
         return false;
     if (memcmp(a.touch_show, b.touch_show, sizeof a.touch_show) || memcmp(a.touch_combo, b.touch_combo, sizeof a.touch_combo) ||
-        memcmp(a.touch_combo_pad, b.touch_combo_pad, sizeof a.touch_combo_pad))
+        memcmp(a.touch_combo_pad, b.touch_combo_pad, sizeof a.touch_combo_pad) || a.item_wheel_pad != b.item_wheel_pad)
         return false;
     if (memcmp(a.binds, b.binds, sizeof a.binds))
         return false;
@@ -1705,8 +1711,8 @@ void crossplay_rows(std::vector<Row> &r) {
         {
             static std::vector<XLobbyRoom> listed;
             static bool asked;  // (the list opens by itself when the answer comes after a tap)
-            XLobbyRoom found[XLOBBY_MAX];
-            int lstate = XL_NONE, n = xlobby_rooms(found, XLOBBY_MAX, &lstate);
+            std::vector<XLobbyRoom> found(XLOBBY_MAX);  // (1.2: 256 of them, off the stack)
+            int lstate = XL_NONE, n = xlobby_rooms(found.data(), XLOBBY_MAX, &lstate);
             Row row;
             row.id = "xplay.lobby";
             row.title = xl("Public rooms", "Salas públicas");
@@ -1721,9 +1727,9 @@ void crossplay_rows(std::vector<Row> &r) {
                           "\"contraseña\" necesitan la suya.");
             Row copy = row;
             auto open_list = [copy]() {
-                XLobbyRoom all[XLOBBY_MAX];
-                int st = XL_NONE, k = xlobby_rooms(all, XLOBBY_MAX, &st);
-                listed.assign(all, all + k);
+                std::vector<XLobbyRoom> all(XLOBBY_MAX);
+                int st = XL_NONE, k = xlobby_rooms(all.data(), XLOBBY_MAX, &st);
+                listed.assign(all.begin(), all.begin() + std::max(k, 0));
                 if (!k) return;
                 std::vector<std::string> names;
                 for (const XLobbyRoom &x : listed)
@@ -1944,7 +1950,7 @@ const char *const bind_titles[] = {"Move forward", "Move back", "Move left", "Mo
                                    "Combined button 1", "Combined button 2", "Combined button 3", "Combined button 4",
                                    "Combined button 5", "Combined button 6", "Combined button 7", "Combined button 8",
                                    "Combined button 9", "Combined button 10", "Combined button 11", "Combined button 12",
-                                   "Combined button 13", "Combined button 14", "Combined button 15"};
+                                   "Combined button 13", "Combined button 14", "Combined button 15", "Item wheel"};
 static_assert(std::size(bind_titles) == BINDS, "a title for each keybind");
 // What else a key (or KEY_MOUSE + a mouse button) does: one of the recomp's own keys (keymap.h), a keybind other than
 // skip, or (for a keybind's) the chat key; nullptr: nothing
@@ -3215,37 +3221,52 @@ void rows_graphics_20(std::vector<Row> &r) {
 }
 void reset_graphics_20() { s.draft.fps = config_defaults().fps; s.draft.town_fps_saver = config_defaults().town_fps_saver; }
 MENU_ENTRY("graphics", 20, rows_graphics_20, reset_graphics_20);
-// (v11, B8: the suggestion "Extended heat limits"; the MH4U port's the same row and texts) Heat limit, by the frame rate:
-// Normal as it comes; High for a device with a fan (a gaming handheld), with its warning. heat_limit.txt (config.h
-// config_heat_high), written at once (the builder's screen writes it too): the game keeps the frames before the heat
-// (platform.h perf_set_high_heat) and the phone build allows more heat (the app's BuilderService, HeatLimit.java)
+// (v11, B8: the suggestion "Extended heat limits"; 1.2: No limit, the owner's "the one who wants it turns it on, and the
+// device's heat is their own business"; the MH4U port's the same row and texts) Heat limit, by the frame rate: Normal as it
+// comes; High for a device with a fan (a gaming handheld), with its warning; No limit, with its warning in red.
+// heat_limit.txt (config.h config_heat_limit), written at once (the builder's screen writes it too): the game keeps the
+// frames before the heat (platform.h perf_set_heat_limit) and the phone build allows more heat, or eases off for none
+// (the app's BuilderService, HeatLimit.java). Android's and the maker's own slowing down stays: the help says so.
 #ifdef __ANDROID__
-int s_heat_high = -1;  // (the file as last read or written: -1 not read yet)
+int s_heat_limit = -1;  // (the file as last read or written: -1 not read yet)
 void rows_graphics_22(std::vector<Row> &r) {
-    if (s_heat_high < 0) s_heat_high = config_heat_high();
-    add_choice(r, "heat", en_es("Heat limit", "Límite de calor"), s_heat_high,
-               {en_es("Normal", "Normal"), en_es("High (fan)", "Alto (ventilador)")}, [](int v) {
-                   if (config_heat_high_store(v == 1)) s_heat_high = v == 1, perf_set_high_heat(s_heat_high);
+    const ImU32 RISK_RED = IM_COL32(255, 72, 60, 255);  // (1.2) No limit's warning: red in every theme
+    if (s_heat_limit < 0) s_heat_limit = config_heat_limit();
+    add_choice(r, "heat", en_es("Heat limit", "Límite de calor"), s_heat_limit,
+               {en_es("Normal", "Normal"), en_es("High (fan)", "Alto (ventilador)"), en_es("No limit", "Sin límite")},
+               [](int v) {
+                   if (config_heat_limit_store(v)) s_heat_limit = v, perf_set_heat_limit(s_heat_limit);
                });
     r.back().title = en_es("Heat limit", "Límite de calor");
-    r.back().warn = s_heat_high == 1;
+    r.back().warn = s_heat_limit != HEAT_NORMAL;
     r.back().help = en_es(
         "How much heat the game and the code library's build allow before they ease off. Normal, as it comes: for phones. "
         "High: only for devices with a fan, such as gaming handhelds. The game keeps the frames before the heat (no "
         "power-saving cores, the clocks raised sooner), and the build keeps all its compilers while the device is only warm "
-        "and pauses with the battery at 52 \xC2\xB0" "C instead of 47 \xC2\xB0" "C. It applies at once. The builder's screen "
-        "has the same switch.",
+        "and pauses with the battery at 52 \xC2\xB0" "C instead of 47 \xC2\xB0" "C. No limit, at your own risk: the app "
+        "eases off for no heat at all. The game raises the clocks sooner still, and the build uses all its compilers and "
+        "never pauses for the battery's heat. Android and the device's maker slow a device that gets too hot down on their "
+        "own whatever this says: that can't be turned off from the app. It applies at once. The builder's screen has the "
+        "same switch.",
         "Cuánto calor aceptan el juego y la creación de la librería de código antes de aflojar. Normal, como viene: para "
         "teléfonos. Alto: solo para equipos con ventilador, como las consolas portátiles. El juego pone los cuadros antes que "
         "el calor (sin núcleos de ahorro, los relojes suben antes), y la creación sigue con todos sus compiladores mientras "
-        "el equipo solo está tibio y se pausa con la batería a 52 \xC2\xB0" "C en vez de 47 \xC2\xB0" "C. Se aplica al "
-        "momento. La pantalla de creación tiene el mismo interruptor.");
-    if (s_heat_high == 1)
+        "el equipo solo está tibio y se pausa con la batería a 52 \xC2\xB0" "C en vez de 47 \xC2\xB0" "C. Sin límite, bajo "
+        "tu riesgo: la app no afloja nada por el calor. El juego sube los relojes todavía antes, y la creación usa todos sus "
+        "compiladores y nunca se pausa por el calor de la batería. Android y el fabricante frenan por su cuenta un equipo que "
+        "se calienta demasiado, diga lo que diga esto: eso no se puede quitar desde la app. Se aplica al momento. La "
+        "pantalla de creación tiene el mismo interruptor.");
+    if (s_heat_limit == HEAT_HIGH)
         note(r, "heat.risk", en_es("Only with a fan. On a phone without one it can get too hot and drain the battery faster; at your own risk.",
                                    "Solo con ventilador. En un teléfono sin uno puede calentarse demasiado y gastar la batería más rápido; bajo tu responsabilidad."));
+    else if (s_heat_limit == HEAT_NONE) {
+        note(r, "heat.none", en_es("No limit, at your own risk: neither the game nor the build eases off for the heat. The device can get very hot and use much more battery. Android and the maker still slow it down on their own when it gets too hot: that can't be turned off here.",
+                                   "Sin límite, bajo tu riesgo: ni el juego ni la creación aflojan por el calor. El equipo puede calentarse mucho y gastar mucha más batería. Android y el fabricante igual lo frenan por su cuenta si se calienta demasiado: eso no se puede quitar desde acá."));
+        r.back().ink = RISK_RED;
+    }
 }
 void reset_graphics_22() {
-    if (config_heat_high_store(0)) s_heat_high = 0, perf_set_high_heat(0);
+    if (config_heat_limit_store(HEAT_NORMAL)) s_heat_limit = HEAT_NORMAL, perf_set_heat_limit(HEAT_NORMAL);
 }
 MENU_ENTRY("graphics", 22, rows_graphics_22, reset_graphics_22);
 #endif
@@ -4447,10 +4468,29 @@ void reset_system_50() {
     s.draft.pause_menu = f.pause_menu;
 }
 MENU_ENTRY("system", 50, rows_system_50, reset_system_50);
+#ifdef _WIN32
+#include "settings_pc_update.inc"  // (1.2: a desktop's in-app update, View::Update)
+#endif
+const char *check_now_help() {
+    return cs("Asks GitHub now for the latest version. With a new one: its size and what changed, and Update downloads it from this project's page, checks that it is the official one and installs it; your save, your settings and your game code stay. Only in the official app.",
+              "Le pregunta ahora a GitHub cuál es la última versión. Si hay una nueva: su tamaño y qué cambia, y Actualizar la descarga de la página de este proyecto, comprueba que sea la oficial y la instala; tu partida, tus ajustes y tu código del juego se quedan. Solo en la app oficial.");
+}
 void rows_system_70(std::vector<Row> &r) {
-#ifdef __ANDROID__  // (the app's start asks GitHub, android/.../Notices.java; a PC has no such check yet)
+    // (the start asks GitHub: android/.../Notices.java, a desktop's runtime/pc_updates.cpp; 1.2: the official app updates
+    // itself, Check now: Android's signed by khorne-hub (GameActivity sets MH_UPDATER), a desktop's our release build)
     add_bool(r, "updates", "Check for updates", &s.draft.updates, ini("Updates"));
+#ifdef __ANDROID__
+    if (getenv("MH_UPDATER")) {
+        action(r, "updates.now", cs("Check now", "Buscar ahora"), []() { ui_request_activity("showUpdater"); });
+        r.back().help = check_now_help();
+    }
 #else  // (a phone: not worth a row)
+#ifdef _WIN32
+    if (pc_update_on()) {
+        action(r, "updates.now", cs("Check now", "Buscar ahora"), []() { update_open(); });
+        r.back().value = update_value(), r.back().help = check_now_help();
+    }
+#endif
     add_bool(r, "confirm.exit", "Confirm exit", &s.draft.confirm_exit, ini("ConfirmExit"));
 #endif
 }
@@ -4606,7 +4646,7 @@ void rows_system_game_10(std::vector<Row> &r) {
     r.back().help = tr("Where the game's exefs and romfs are read from. A new folder is used the next time the game starts.");
     verify_row(r);
     action(r, "save.folder", tr("Save folder"), []() { ui_request_save_folder(); });
-    r.back().help = tr("Where your save is kept. Choose a folder that a sync app shares with your other devices (the PC version too) to carry your hunt between them. Your save is copied there first, and the game restarts to use it.");
+    r.back().help = tr("Where your save is kept. Use khorne-ports to keep it in one folder with your other ports' saves, for a sync app to carry it to your PC and your other phones, or choose any folder. Your save is copied there first, and the game restarts to use it.");
     action(r, "save.import", tr("Import save"), []() { ui_request_save_import(); });
     r.back().help = tr("Brings your save from an emulator or another device. It replaces the characters on this device, and the current save is kept in a copy.");
     action(r, "save.export", tr("Export save"), []() { ui_request_save_export(); });
@@ -4617,6 +4657,8 @@ void rows_system_game_10(std::vector<Row> &r) {
     action(r, "game.folder", tr("Game folder"), []() { ui_request_game_folder(); });
     r.back().help = tr("Where the game's exefs, romfs and mhgugame.dll are read from. A new folder is used the next time the game starts.");
     verify_row(r);
+    action(r, "save.folder", tr("Save folder"), []() { ui_request_save_folder(); });  // (1.2: runtime/savefolder_pc.inc)
+    r.back().help = tr("Where your save is kept. Use khorne-ports to keep it in a folder your sync app (Google Drive for desktop, OneDrive, Dropbox) shares with your phones, or choose any folder. Your save is copied there first, and the game restarts to use it.");
     action(r, "save.import", tr("Import save"), []() { ui_request_save_import(); });
     r.back().help = tr("Brings your save from an emulator or another device: choose its file named system. It replaces the characters here, and the current save is kept in a copy.");
     action(r, "save.export", tr("Export save"), []() { ui_request_save_export(); });
@@ -4828,13 +4870,15 @@ const char *const TB_TITLES[TB_COUNT] = {"Attacks (A / X)", "Evade (B)", "Guard 
                                          "Menu pad", "Run with the stick", "Keep guarding while sliding", "Lock-on button", "Floating stick",
                                          "L and R in menus", "D-pad in menus", "Hunter Arts with a controller",
                                          "Long press hides the controls", "Slide between buttons: both pressed",
-                                         "Camera on the right half only", "Map button", "Weapon tree button", "Hunter Arts buttons", "Auto-run button"};
+                                         "Camera on the right half only", "Map button", "Weapon tree button", "Hunter Arts buttons", "Auto-run button",
+                                         "Item wheel", "Use the item picked on the wheel", "Hide the game's Hunter Arts panel"};
 const char *const TB_KEYS[TB_COUNT] = {"ShowAttacks", "ShowDodge", "ShowGuard", "ShowSheathe", "ShowPlus", "ShowMinus", "ShowDpad",
                                        "ShowL", "ShowZL", "ShowZR", "ShowL3", "ShowR3", "ShowStick", "ShowRanged", "ShowFire",
                                        "ShowSecond", "ShowAim", "ShowRangedSpecial", "ShowAmmo", "ShowItemArrows", "ShowMenuZL",
                                        "ShowMenuZR", "ShowMenuPad", "StickRun", "GuardSlide", "ShowLockOn", "FloatingStick",
                                        "ShowMenuLR", "DpadInMenus", "ArtsWithController", "HoldToHide", "SlideBoth",
-                                       "CameraRightHalf", "ShowMapButton", "ShowWeaponTree", "ShowArtButtons", "AutoRunButton"};
+                                       "CameraRightHalf", "ShowMapButton", "ShowWeaponTree", "ShowArtButtons", "AutoRunButton",
+                                       "ItemWheel", "ItemWheelUse", "HideArtsPanel"};
 // (their rows' order: each way of a button by it - keeping the guard by Guard, the run and the floating stick by the stick,
 // the D-pad in menus by the D-pad -, the menu pad before the tabs that go with it; the Hunter Arts' taps with a controller
 // last, a controller's way. The floating stick and the Arts' taps have rows of their own elsewhere: tb_elsewhere)
@@ -4842,8 +4886,9 @@ const int TB_ORDER[TB_COUNT] = {TB_ATTACKS, TB_DODGE, TB_GUARD, TB_GUARD_SLIDE, 
                                 TB_DPAD_MENUS, TB_L, TB_ZL, TB_LOCKON, TB_MAP_BUTTON, TB_WEAPON_TREE, TB_ZR, TB_L3, TB_R3, TB_STICK,
                                 TB_FLOAT_STICK, TB_STICK_RUN, TB_RUN_BUTTON,
                                 TB_RANGED, TB_FIRE, TB_SECOND, TB_AIM, TB_RSPECIAL, TB_AMMO, TB_ITEM_ARROWS, TB_MENU_PAD, TB_MENU_LR,
-                                TB_MENU_ZL, TB_MENU_ZR, TB_ART_BUTTONS, TB_ARTS_PAD, TB_HOLD_HIDE, TB_CAM_RIGHT};
-static_assert(TB_COUNT == 37, "TB_ORDER: a place for each of the touch settings");
+                                TB_MENU_ZL, TB_MENU_ZR, TB_ART_BUTTONS, TB_HIDE_ARTS_HUD, TB_ITEM_WHEEL, TB_WHEEL_USE, TB_ARTS_PAD, TB_HOLD_HIDE,
+                                TB_CAM_RIGHT};
+static_assert(TB_COUNT == 40, "TB_ORDER: a place for each of the touch settings");
 int s_combo;  // the combined button being edited
 // (S2) Combined button k in the lists: the first six always, then each one used (its buttons, its controller button or
 // key) and the one after the last used, up to TOUCH_COMBOS: the rest start empty and out of the way
@@ -4893,6 +4938,12 @@ void touch_button_rows(std::vector<Row> &r) {
                 r.back().help = tr("The menu pad's L and R tabs above it, which turn the menus' pages (ZL and ZR when the game's options turn pages with them). Off: the menu pad without them.");
             if (i == TB_ARTS_PAD)
                 r.back().help = tr("With a controller connected (the touch controls hidden), a tap on a Hunter Art's panel performs it, with what your Control Type uses for it. Off: the panel takes no taps then.");
+            if (i == TB_ITEM_WHEEL)  // (1.2: runtime/item_wheel.h; the other ports' the same words)
+                r.back().help = xl("In a quest, your Item Pouch as a ring of eight, page by page as the pouch keeps it: each item always in the same direction, so arranging the pouch arranges the wheel. Hold its button and slide to an item: letting go puts it on the item bar. A tap leaves it open for a tap on an item. A long press on the item bar opens it too. With a keyboard, hold G (Keybinds: Item wheel) and move the mouse; with a controller, hold the button you give it in Controls > Controller and tilt the right stick. Move its button or make it bigger in Customize controls and HUD.",
+                                   "En una misión, tu bolsa de objetos como un anillo de ocho, página por página como la guarda la bolsa: cada objeto siempre en la misma dirección, así que ordenar la bolsa ordena la rueda. Mantén su botón y desliza hasta un objeto: al soltar queda en la barra de objetos. Un toque la deja abierta para tocar un objeto. Mantener la barra de objetos también la abre. Con teclado, mantén G (Asignación de teclas: Rueda de objetos) y mueve el ratón; con mando, mantén el botón que le asignes en Controles > Mando e inclina la palanca derecha. Mueve su botón o agrándalo en Personalizar controles y HUD.");
+            if (i == TB_WHEEL_USE)
+                r.back().help = xl("With the item wheel on: the item you pick on it is also used, as a tap on the item bar uses it (Y: with the weapon out, most weapons sheathe it first). Off: it is only put on the bar.",
+                                   "Con la rueda de objetos activada: el objeto que elijas en ella también se usa, como lo usa un toque en la barra de objetos (Y: con el arma desenvainada, la mayoría de las armas primero la envainan). Apagado: solo queda en la barra.");
             if (i == TB_SLIDE_BOTH)  // (1.0.1, both platforms; the MH4U port's the same name and default)
                 r.back().help = tr("On: a thumb that slides from one button onto another keeps both pressed, as two fingers would: R onto B as onto X, Evade onto an attack, one attack onto the other, any of A, B, X, Y and the shoulder buttons onto another, the combined buttons too. Slid back onto the button it started on, that one alone again. Never in the game's menus. Off: the slides of 1.0.");
 #ifndef __ANDROID__  // (the default ini says nothing of these two; a phone's: PHONE_HELP)
@@ -4930,6 +4981,7 @@ void touch_button_rows(std::vector<Row> &r) {
 // touch_profile_*), not on the menu's settings; replacing or emptying a slot asks for a second tap. The layout editor's
 // Profile window does the same. The MH4U port's the same rows and texts
 int s_profile = 1;        // the slot View::ProfileSlot shows
+int s_found_n = 0;        // (1.2) the other ports' profiles View::ProfileOther lists (touch_profile_find)
 std::string s_prof_arm;   // the row tapped once that a second tap confirms ("" none)
 std::string s_prof_said;  // what the last action did (a note under the rows)
 // (1.1, A10) a slot's title: "Profile 3", or with the name the player gave it, "Profile 3: Bow"
@@ -5068,8 +5120,64 @@ void profile_slot_rows(std::vector<Row> &r) {
 #endif
     });
     r.back().help = tr("Puts a profile from a .zip made with Export in this slot, with its pictures.");
+    // (1.2) a profile of another of the four ports (MHGU, MHXX, MH4U, MH3U) found on this device, converted into this slot
+    action(r, "ps.other", tr("Import from another game"), []() {
+        s_prof_arm.clear(), s_prof_said.clear();
+        s_found_n = touch_profile_find();
+        push(View::ProfileOther, "po.0");
+    });
+    r.back().help = tr("Brings a profile of MHGU, MHXX, MH4U or MH3U on this device into this slot: the buttons both games have go where they were, with their pictures, and the page says which ones this game hasn't.");
     if (!s_prof_said.empty()) note(r, "ps.said", s_prof_said);
     action(r, "ps.back", tr("Back"), []() { s_prof_arm.clear(), pop(); });
+}
+// (1.2) Import from another game: the other ports' profiles found on this device (the copies each keeps in
+// Documents/<GAME>/profiles, the .zip files their Export made, khorne-ports' of 1.1), each one's tap bringing it into the
+// slot (a second tap where the slot holds one); a .zip chosen by hand as Import's; the search again. What came, and what
+// has no equivalent here, said below. The MHXX, MH4U and MH3U ports' the same rows and texts
+void profile_other_rows(std::vector<Row> &r) {
+    touch_profile_import_poll();  // (Android, Choose a file: the .zip the app's screen copied in)
+    char said[600];
+    if (touch_profile_said(said, sizeof said)) s_prof_said = said, s_prof_arm.clear();
+    const int n = s_profile;
+    const bool used = touch_profile_kind(n) >= 0;
+    if (s_found_n > 0) note(r, "po.what", fmt("Into profile %d. Found on this device:", n));
+    for (int i = 0; i < s_found_n; i++) {
+        const std::string id = "po." + std::to_string(i);
+        char title[160], where[160];
+        touch_profile_found(i, title, sizeof title, where, sizeof where);
+        action(r, id, s_prof_arm == id ? std::string(tr("Tap again to replace it")) : std::string(title), [id, i, n, used]() {
+            if (used && s_prof_arm != id) {
+                s_prof_arm = id;
+                return;
+            }
+            s_prof_arm.clear(), s_prof_said.clear();
+            touch_profile_import_found(n, i);
+        });
+        r.back().value = where;
+        r.back().help = tr("Its buttons into this slot, where they were in that game, with their pictures. A second tap if the slot already holds a profile.");
+    }
+    if (s_found_n <= 0)
+        note(r, "po.none", tr("No profiles of the other games on this device yet. From 1.2 each game keeps a copy of its profiles in Documents/<game>/profiles; a .zip made with Export works too (Choose a file)."));
+    action(r, "po.file", tr(s_prof_arm == "po.file" ? "Tap again to replace it" : "Choose a file"), [n, used]() {
+        if (used && s_prof_arm != "po.file") {
+            s_prof_arm = "po.file";
+            return;
+        }
+        s_prof_arm.clear(), s_prof_said.clear();
+#ifdef __ANDROID__
+        touch_profile_import_wait(n);
+        ui_request_activity("importProfile");
+#else
+        pc_profile_import(n);
+#endif
+    });
+    r.back().help = tr("A .zip made with Export in any of the four games: another game's is converted, as the ones above.");
+    action(r, "po.again", tr("Look again"), []() {
+        s_prof_arm.clear();
+        s_found_n = touch_profile_find();
+    });
+    if (!s_prof_said.empty()) note(r, "po.said", s_prof_said);
+    action(r, "po.back", tr("Back"), []() { s_prof_arm.clear(), pop(); });
 }
 // The layout group's places on the menu (MENU.md 3.1): the profiles' link on Controls (a desktop with no touch screen too:
 // its profiles hold the HUD, which Move the HUD edits), the pictures and the floating stick on Touch controls
@@ -5109,6 +5217,32 @@ void rows_controls_pad_150(std::vector<Row> &r) {
 }
 void reset_controls_pad_150() { s.draft.touch_show[TB_ARTS_PAD] = config_defaults().touch_show[TB_ARTS_PAD]; }
 MENU_ENTRY("controls/pad", 150, rows_controls_pad_150, reset_controls_pad_150, touch_rows);
+// (1.2) The item wheel on a controller (runtime/item_wheel.h): its button; and, where Buttons on the screen doesn't show
+// (a PC without touch controls), the wheel itself and the use of the item picked, which are there otherwise
+void rows_controls_pad_155(std::vector<Row> &r) {
+    Config &c = s.draft;
+    if (!touch_rows()) {
+        add_bool(r, "wheel.on", "Item wheel", &c.touch_show[TB_ITEM_WHEEL], ini("ItemWheel"));
+        r.back().help = xl("In a quest, your Item Pouch as a ring of eight, page by page as the pouch keeps it: each item always in the same direction, so arranging the pouch arranges the wheel. Hold its button and slide to an item: letting go puts it on the item bar. A tap leaves it open for a tap on an item. A long press on the item bar opens it too. With a keyboard, hold G (Keybinds: Item wheel) and move the mouse; with a controller, hold the button you give it below and tilt the right stick. Move its button or make it bigger in Customize controls and HUD.",
+                           "En una misión, tu bolsa de objetos como un anillo de ocho, página por página como la guarda la bolsa: cada objeto siempre en la misma dirección, así que ordenar la bolsa ordena la rueda. Mantén su botón y desliza hasta un objeto: al soltar queda en la barra de objetos. Un toque la deja abierta para tocar un objeto. Mantener la barra de objetos también la abre. Con teclado, mantén G (Asignación de teclas: Rueda de objetos) y mueve el ratón; con mando, mantén el botón que le asignes abajo e inclina la palanca derecha. Mueve su botón o agrándalo en Personalizar controles y HUD.");
+        add_bool(r, "wheel.use", "Use the item picked on the wheel", &c.touch_show[TB_WHEEL_USE], ini("ItemWheelUse"));
+        r.back().help = xl("With the item wheel on: the item you pick on it is also used, as a tap on the item bar uses it (Y: with the weapon out, most weapons sheathe it first). Off: it is only put on the bar.",
+                           "Con la rueda de objetos activada: el objeto que elijas en ella también se usa, como lo usa un toque en la barra de objetos (Y: con el arma desenvainada, la mayoría de las armas primero la envainan). Apagado: solo queda en la barra.");
+    }
+    std::vector<std::string> names;
+    for (int v = 0; v < PADB_NAMED; v++) names.push_back(pad_button_name(v));
+    int cur = c.item_wheel_pad >= 0 && c.item_wheel_pad < PADB_NAMED ? c.item_wheel_pad : PADB_NONE;
+    add_choice(r, "wheel.pad", "Item wheel: controller button", cur, names, [](int v) { s.draft.item_wheel_pad = v; },
+               ini("ItemWheelPad"));
+    r.back().help = xl("A controller's button that, held, opens the item wheel: tilt the right stick toward an item and let go to pick it; L and R turn its page, B closes it. That button is the wheel's then, not the game's.",
+                       "Un botón del mando que, mantenido, abre la rueda de objetos: inclina la palanca derecha hacia un objeto y suelta para elegirlo; L y R cambian de página, B la cierra. Ese botón pasa a ser de la rueda, no del juego.");
+}
+void reset_controls_pad_155() {
+    Config f = config_defaults();
+    s.draft.item_wheel_pad = f.item_wheel_pad;
+    if (!touch_rows()) s.draft.touch_show[TB_ITEM_WHEEL] = f.touch_show[TB_ITEM_WHEEL], s.draft.touch_show[TB_WHEEL_USE] = f.touch_show[TB_WHEEL_USE];
+}
+MENU_ENTRY("controls/pad", 155, rows_controls_pad_155, reset_controls_pad_155);
 void combo_rows(std::vector<Row> &r) {
     static const char *const NAMES[16] = {"A", "B", "X", "Y", "L3", "R3", "L", "R", "ZL", "ZR", "Plus", "Minus", "Left", "Up", "Right", "Down"};
     static const int ORDER[16] = {0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 13, 15, 12, 14, 4, 5};  // (the face buttons first)
@@ -5260,10 +5394,14 @@ std::vector<Row> rows_for_view(bool *open) {
     if (s.view == View::PadCapture) { pad_capture_rows(r); return r; }
     if (s.view == View::Profiles) { profile_rows(r); return r; }
     if (s.view == View::ProfileSlot) { profile_slot_rows(r); return r; }
+    if (s.view == View::ProfileOther) { profile_other_rows(r); return r; }  // (1.2)
     if (s.view == View::ColourPreset) { colour_preset_rows(r); return r; }
     if (s.view == View::PadList) { pad_list_rows(r); return r; }
     if (s.view == View::PadMap) { pad_map_rows(r); return r; }
     if (s.view == View::Verify) { verify_rows(r); return r; }
+#ifdef _WIN32
+    if (s.view == View::Update) { update_rows(r); return r; }  // (1.2: settings_pc_update.inc)
+#endif
     if (chat_typing_lines()) {  // (the chat window's: Send, the keys, and the chat's lines - settings_chat.inc)
         chat_typing_rows(r);
         return r;
@@ -5440,8 +5578,10 @@ struct PhoneHelp {
 const PhoneHelp PHONE_HELP[] = {
     {"AutoRunButton", "With Run with the stick on: its small circle with a padlock shown as a button of its own whenever you can run, above the stick or where you put it in Customize controls and HUD. A tap and the hunter runs forward by itself, steered with the camera; another tap, the stick, drawing the weapon or a menu end it.",
      "Con Correr con la palanca activado: su circulito con candado se ve como un botón propio siempre que puedas correr, arriba de la palanca o donde lo pongas en Personalizar controles y HUD. Un toque y el cazador corre solo hacia adelante, guiado con la cámara; otro toque, la palanca, desenvainar o un menú lo terminan."},
-    {"ShowArtButtons", "Buttons of their own for your Hunter Arts in a quest (1, 2, 3, as many as you have): a tap performs that art as a tap on its row of the HUD's panel does, with the controls of your Control Type. Move them or make them bigger in Customize controls and HUD; the panel still shows how full each one is.",
-     "Botones propios para tus Artes de caza en una misión (1, 2, 3, tantos como tengas): un toque hace esa arte como un toque en su fila del panel del HUD, con los controles de tu Tipo de control. Muévelos o agrándalos en Personalizar controles y HUD; el panel sigue mostrando cuánto está cargada cada una."},
+    {"ShowArtButtons", "Buttons of their own for your Hunter Arts in a quest (1, 2, 3, as many as you have): a tap performs that art as a tap on its row of the HUD's panel does, with the controls of your Control Type. A ring round each one fills with its charge; until it is full the button is faded and does nothing, and when the art is ready the ring turns green and the button works. Move them or make them bigger in Customize controls and HUD.",
+     "Botones propios para tus Artes de caza en una misión (1, 2, 3, tantos como tengas): un toque hace esa arte como un toque en su fila del panel del HUD, con los controles de tu Tipo de control. Un anillo alrededor de cada uno se llena con su carga; hasta que se llena el botón está atenuado y no hace nada, y cuando el arte está lista el anillo se pone verde y el botón funciona. Muévelos o agrándalos en Personalizar controles y HUD."},
+    {"HideArtsPanel", "With the Hunter Arts buttons on: the game's own panel of Hunter Arts off the screen, for a cleaner view while you use the buttons (their rings show each art's charge). Off: the panel stays.",
+     "Con los botones de Artes de caza activados: el panel de Artes de caza del juego desaparece de la pantalla, para una vista más limpia mientras usas los botones (sus anillos muestran la carga de cada arte). Apagado: el panel queda."},
     {"ShowWeaponTree", "The port's own button, in the Smithy while it shows a weapon (Forge, Upgrade): a tap opens that weapon's tree, with what you have and wear, the weapons before it and the next ones as ?. The right stick's click opens it too; off, the click is the game's (and a mod's). Move it or make it bigger with Customize controls and HUD.",
      "Un botón propio del port, en la herrería mientras muestra un arma (Forjar, Mejorar): un toque abre el árbol de esa arma, con las que tienes y la equipada, las anteriores y las siguientes como ?. El clic de la palanca derecha también lo abre; apagado, el clic queda para el juego (y sus mods). Muévelo o agrándalo con Personalizar controles y HUD."},  // (1.0.2)
     {"RenderScale", "The size of the 3D picture against the screen's. Lower runs faster and looks softer.",
@@ -5526,7 +5666,8 @@ const PhoneHelp PHONE_HELP[] = {
     {"Controls", "Auto: they show while no controller is connected. Never: only the settings button stays.",
      "Automático: se ven mientras no haya un mando conectado. Nunca: solo queda el botón de opciones."},
     {"MoveHUD", "On: with the touch controls the HUD has an arrangement of its own, out of your thumbs' way. Off: the same HUD as without them.", "Activado: con los controles táctiles el HUD tiene un acomodo propio, lejos de los pulgares. Desactivado: el mismo HUD que sin ellos."},
-    {"CameraSpeed", "How far the camera turns for a drag.", "Cuánto gira la cámara al arrastrar."},
+    {"CameraSpeed", "How far the camera turns for a drag: at 1.00x about 90 degrees for a drag the screen's height, the same in the four ports; up to 5.00x.",
+     "Cuánto gira la cámara al arrastrar: con 1,00x unos 90 grados por un arrastre del alto de la pantalla, igual en los cuatro ports; hasta 5,00x."},
     {"Opacity", "How solid the touch controls look.", "Qué tan sólidos se ven los controles táctiles."},
     {"Vibration", "A short vibration when you press a touch control.", "Una vibración corta al tocar un control."},
     {"PhoneRumble", "The game's rumble on the phone too, with or without a controller.", "La vibración del juego también en el teléfono, con o sin mando."},
@@ -5547,8 +5688,8 @@ const PhoneHelp PHONE_HELP[] = {
      "Copia el contenido descargable gratuito (misiones de evento, packs de objetos, Palicoes) a una partida que todavía no lo recibió."},
     {"FrameGen", "Doubles the frames you see: a picture made between each two of the game's, so 30 FPS look like 60. It works only when the FPS limit is half the screen's refresh rate or less (30 FPS on a 60 Hz screen) and not in the game's menus. It adds a little input delay (about one refresh of the screen), fast movement can show artifacts (smears at the edges of what moves), and it costs GPU work: if the game falls below its FPS limit with it for a few seconds (a weak phone), it pauses itself. The HUD is never warped. Off by default.",
      "Duplica los cuadros que ves: una imagen hecha entre cada dos del juego, así 30 FPS se ven como 60. Funciona solo cuando el límite de FPS es la mitad de la frecuencia de la pantalla o menos (30 FPS en una pantalla de 60 Hz) y fuera de los menús del juego. Agrega un poco de retraso a los controles (más o menos un refresco de la pantalla), en los movimientos rápidos pueden verse defectos (manchas en los bordes de lo que se mueve) y le cuesta trabajo a la GPU: si con ella el juego baja de su límite de FPS unos segundos (un teléfono débil), se pausa sola. El HUD nunca se deforma. Apagado por defecto."},
-    {"Updates", "At most once a day the app asks GitHub for the latest version (nothing else is sent) and tells you at the next start when there is a new one. It never downloads or installs anything by itself.",
-     "Como mucho una vez al día la app le pregunta a GitHub cuál es la última versión (no se envía nada más) y te avisa al abrir el juego cuando hay una nueva. Nunca descarga ni instala nada por su cuenta."},
+    {"Updates", "At most once a day the app asks GitHub for the latest version (nothing else is sent) and tells you at the next start when there is a new one. It never downloads or installs anything without you.",
+     "Como mucho una vez al día la app le pregunta a GitHub cuál es la última versión (no se envía nada más) y te avisa al abrir el juego cuando hay una nueva. Nunca descarga ni instala nada sin ti."},
 };
 #endif
 std::string help_text(const Row &r) {
@@ -6001,16 +6142,17 @@ void draw_rows(std::vector<Row> &rows, bool list = false) {
                 w->DrawList->AddRect(a, b, fade(theme().accent, .55f), round, 0, std::max(1.f, s.m.line * .5f));
             }
             diamond(w->DrawList, ImVec2(p.x + font * .6f, p.y + top + (who ? who * .55f : size * .55f)), size * .18f,
-                    r.warn ? theme().warn : theme().accent);
+                    r.ink ? (ImU32)r.ink : r.warn ? theme().warn : theme().accent);
             if (who)
                 shadow_text(w->DrawList, who, ImVec2(p.x + indent, p.y + top),
                             r.who_mine ? theme().text_dim : r.who_ink ? (ImU32)r.who_ink : theme().accent, r.who.c_str());
             if (strip)
-                shadow_text(w->DrawList, size, ImVec2(p.x + indent, p.y + top + who), r.warn ? theme().warn : theme().text,
-                            r.title.c_str(), wrap);
+                shadow_text(w->DrawList, size, ImVec2(p.x + indent, p.y + top + who),
+                            r.ink ? (ImU32)r.ink : r.warn ? theme().warn : theme().text, r.title.c_str(), wrap);
             else
                 w->DrawList->AddText(ImGui::GetFont(), size, ImVec2(p.x + indent, p.y + top + who),
-                                     r.warn ? theme().warn : r.who.empty() && !r.bright ? theme().text_dim : theme().text,
+                                     r.ink ? (ImU32)r.ink : r.warn ? theme().warn
+                                     : r.who.empty() && !r.bright ? theme().text_dim : theme().text,
                                      r.title.c_str(), nullptr, wrap);
             continue;
         }
@@ -6576,12 +6718,14 @@ std::string view_title() {
                     : s.view == View::PadCapture ? "Press a controller button"
                     : s.view == View::Profiles   ? "Control profiles"
                     : s.view == View::ProfileSlot ? "Control profile"
+                    : s.view == View::ProfileOther ? "Import from another game"
                     : s.view == View::PadList    ? "Map a controller"
                     : s.view == View::PadMap     ? "Map a controller"
                     : s.view == View::KeyCapture ? "Press the key for chat (Esc: cancel)"
                     : s.view == View::ImportSave ? "Import this save? The characters here are replaced by its own and the game restarts; the current save is kept in a copy."
                     : s.view == View::Licenses   ? "Licenses"
                     : s.view == View::Verify     ? "Verify game files"
+                    : s.view == View::Update     ? cs("Check for updates", "Buscar actualizaciones")
                     : s.view == View::OpenSite   ? "Open the project's page?"
                     : s.view == View::OpenDiscord ? "Open the community's Discord?"
                     : s.view == View::BuildCode  ? "Close the game and build the game code?"
@@ -7327,7 +7471,8 @@ void touch_panel(bool *open, const Config &before) {
         y += chat_first_row(chat_can_say(), false, y) + pad;
         y += error_text(y, left, end - left);
         list_rect = ImRect(left, y, end, bottom);
-    } else if (s.view == View::TouchButtons || s.view == View::Profiles || s.view == View::ProfileSlot || s.view == View::Chat ||
+    } else if (s.view == View::TouchButtons || s.view == View::Profiles || s.view == View::ProfileSlot || s.view == View::ProfileOther ||
+               s.view == View::Chat ||
                s.view == View::Friends || s.view == View::ColourPreset) {
         float y = top + error_text(top, left, end - left);
         list_rect = ImRect(left, y, end, bottom);

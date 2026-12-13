@@ -55,6 +55,7 @@ bool overlay_chat_typing(void);
 #include "textinput.h"
 #include "touch.h"
 #include "weapon_tree.h"
+#include "item_wheel.h"
 #ifdef __ANDROID__
 #include <jni.h>
 static void report_soon(void);  // (the input report: a device came or went)
@@ -87,6 +88,7 @@ static const int bind_buttons[BINDS] = {
     [BIND_COMBO1] = -3, [BIND_COMBO2] = -3, [BIND_COMBO3] = -3, [BIND_COMBO4] = -3, [BIND_COMBO5] = -3, [BIND_COMBO6] = -3,
     [BIND_COMBO7] = -3, [BIND_COMBO8] = -3, [BIND_COMBO9] = -3, [BIND_COMBO10] = -3, [BIND_COMBO11] = -3,
     [BIND_COMBO12] = -3, [BIND_COMBO13] = -3, [BIND_COMBO14] = -3, [BIND_COMBO15] = -3,
+    [BIND_ITEM_WHEEL] = -4,  // (1.2: held, the item wheel: runtime/item_wheel.h)
 };
 static uint32_t mouse_held;  // the mouse buttons held (bit: SDL_BUTTON_*), while captured
 // (the game's menus: the buttons pressed while a menu had the mouse, or held as one took it, are the menu's until let
@@ -549,6 +551,11 @@ static void control_poll(void) {
                 settings_panel_request_view(atoi(arg));
                 continue;
             }
+            if (!strcmp(cmd, "savefolder")) {  // (1.2) Settings -> Save folder, as its row does (runtime/savefolder_pc.inc)
+                void ui_request_save_folder(void);
+                ui_request_save_folder();
+                continue;
+            }
             if (!strcmp(cmd, "sdlquit")) { // Same path as the window close button / Alt+F4 (runtime tests).
                 SDL_Event event = {0}; event.type = SDL_EVENT_QUIT; SDL_PushEvent(&event);
                 continue;
@@ -713,6 +720,14 @@ static void control_poll(void) {
                 if (!strcmp(arg, "export")) touch_profile_export(atoi(arg2), path);
                 else touch_profile_import(atoi(arg2), path);
                 if (touch_profile_said(said, sizeof said)) LOG("[control] profilezip: %s\n", said);
+                continue;
+            }
+            if (!strcmp(cmd, "profileother")) {  // profileother <slot> [found]: the other ports' profiles looked for (the
+                                                 // settings' Import from another game), the found one imported (1.2)
+                char said[600];
+                int found = touch_profile_find();
+                if (arg2[0] && atoi(arg2) >= 0 && atoi(arg2) < found) touch_profile_import_found(atoi(arg), atoi(arg2));
+                if (touch_profile_said(said, sizeof said)) LOG("[control] profileother: %s\n", said);
                 continue;
             }
             if (!strcmp(cmd, "finger")) { finger_command(line); continue; }
@@ -1160,6 +1175,7 @@ void host_input_event(const SDL_Event *e) {
     if (e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_MOUSE_BUTTON_DOWN)
         settings_panel_credits_tap();  // (the credits shown at the start close at a tap: runtime/settings_panel.cpp)
     if (weapon_tree_event(e)) return;  // (1.0.2: the Smithy's weapon tree open: Back, Esc, the fingers, the mouse)
+    if (item_wheel_event(e)) return;   // (1.2: the item wheel open: its fingers, the mouse, Esc and Back)
     if (touch_event(e)) return;  // (fingers: the touch controls, or the settings menu's mouse: runtime/touch.cpp)
     if (overlay_event(e)) return;  // (Forge's menu open: keyboard and mouse are its)
 #ifndef __ANDROID__
@@ -1370,6 +1386,7 @@ static void gyro_update(void) {
     if ((right != 0 || up != 0) && k > 0) mouse_dx += right * k, mouse_dy -= up * k, touch_cam_ns = now;
 }
 
+static int own_aim(void);  // (a bow's or a bowgun's own aim, the port's to turn: below)
 static void mouse_update(int *rx, int *ry) {
     // (Forge's menu, the chat box, a text the game asks for: the pointer is theirs)
     bool want = mouse_grab && !overlay_menu_open() && !chat_active() && !textinput_active();
@@ -1472,8 +1489,19 @@ static void mouse_update(int *rx, int *ry) {
     // (1.1, A2) A gun's own aim (hle/weapon.c weapon_aiming): the game reads the stick's up and down there apart from its
     // across, each past a dead zone of its own, so a drag (or the gyro, or the mouse) moved the reticle in four directions
     // only, and a slow one up or down not at all. Up and down turn the aim's pitch itself instead, at the hunt camera's
-    // rate (GYRO_COUNT_DEG a count, as the touch aim's slide: hle/mousecam.c aim_pitch), the stick only across: the
+    // rate (GYRO_COUNT_DEG a count, as the touch aim's slide: hle/mousecam.c aim_turn), the stick only across: the
     // reticle goes any way the finger does
+    // (next) A bow's own aim and a bowgun's (hle/weapon.c weapon_bow_aiming: its aiming mode, a draw from it;
+    // weapon_gun_aiming: its quick aim, its scope, the aim after a shot from them): both ways turn it themselves, up and
+    // down its pitch and across its heading, at that same rate (hle/mousecam.c aim_turn): the stick's across there has the
+    // same dead zone of half a tilt, past which the game turns at once, so a slow drag or a small turn of the phone went
+    // up and down only, and a bow's diagonal one not at all (the PC: a mouse at 600 counts a second, 45 degrees, nothing)
+    if (own_aim()) {
+        if (mouse_dx != 0 || mouse_dy != 0)
+            touch_aim_yaw_add(mouse_dx * GYRO_COUNT_DEG), touch_aim_pitch_add(-mouse_dy * GYRO_COUNT_DEG);
+        mouse_dx = mouse_dy = vx = vy = 0;
+        return;
+    }
     if (mouse_dy != 0 && weapon_aiming(weapon_hunter())) {
         touch_aim_pitch_add(-mouse_dy * GYRO_COUNT_DEG);
         mouse_dy = 0, vy = 0;
@@ -1490,6 +1518,36 @@ static void mouse_update(int *rx, int *ry) {
     if (m < 0.02f) return;
     float t = (MOUSE_DEADZONE + (1.0f - MOUSE_DEADZONE) * (m > 1.0f ? 1.0f : m)) / m;
     *rx += (int)(x * t * 32767.0f), *ry += (int)(y * t * 32767.0f);
+}
+
+// (next) The right stick in a bow's or a bowgun's own aim (hle/weapon.c weapon_bow_aiming, weapon_gun_aiming): a
+// controller's, the camera's keys. The game turned the aim by each of its axes alone, past a dead zone of half a tilt
+// and then at once at about half its speed, so a stick leant within 30 degrees of an axis turned it along that axis
+// only, and no turn was slow. Here the stick turns it itself (hle/mousecam.c aim_turn), the way it leans and as far:
+// from the player's dead zone ([Controls] Deadzone, where host_input_update starts a controller's tilt at
+// MOUSE_DEADZONE) to a full tilt at the game's own full speed, measured on the PC at 30 fps: a bow 312 heading units and
+// 4 aim units an update, a bowgun's quick aim 403 and 3.9 (a light and a heavy one alike), its scope 512 and 6.0. The
+// game gets no right stick then
+static const float AIM_YAW_DPS[3] = {51.4f, 66.4f, 84.4f};    // (a bow, a bowgun's quick aim, its scope)
+static const float AIM_PITCH_DPS[3] = {54.0f, 52.9f, 81.0f};
+static int own_aim(void) {  // 1 a bow's, 2 a bowgun's quick aim, 3 its scope, 0 none
+    if (weapon_bow_aiming(weapon_hunter())) return 1;
+    int gun = weapon_gun_aim_now();
+    return gun ? 1 + gun : 0;
+}
+static void aim_stick(int *rx, int *ry) {
+    static uint64_t last;
+    uint64_t now = plat_now_ns();
+    float dt = last ? (float)(now - last) * 1e-9f : 0.0f;
+    last = now;
+    if (dt > 0.1f) dt = 0.1f;
+    int kind = *rx == 0 && *ry == 0 ? 0 : own_aim();
+    if (!kind) return;
+    float x = clamp_axis(*rx) / 32767.0f, y = clamp_axis(*ry) / 32767.0f, m = sqrtf(x * x + y * y);
+    *rx = *ry = 0;
+    if (m <= MOUSE_DEADZONE) return;
+    float k = fminf(1.0f, (m - MOUSE_DEADZONE) / (1.0f - MOUSE_DEADZONE)) / m * dt;
+    touch_aim_yaw_add(x * k * AIM_YAW_DPS[kind - 1]), touch_aim_pitch_add(y * k * AIM_PITCH_DPS[kind - 1]);
 }
 
 // The game's rumble (input_rumble) to the controller: on a change, at most every 16 ms (the game sends a value every
@@ -1735,6 +1793,7 @@ void host_input_update(void) {
     mouse_update(&rx, &ry);
 
     uint64_t before_pad = b;  // (what the controller adds: an editor's B and +, below)
+    bool wheel_pad = false;   // (1.2: the item wheel's controller button held)
     uint64_t pad_plain = 0;   // (...and what it would add without the combined buttons: the settings menu's, below)
     if (pad) {
         // combined buttons on the controller's own ([Touch] Combo*Pad): that button is theirs now, not what it was.
@@ -1757,6 +1816,20 @@ void host_input_update(void) {
                 held = SDL_GetGamepadButton(pad, PAD_OF[on]);
             }
             if (held) b |= combo;
+        }
+        // (1.2) the item wheel's button ([Touch] ItemWheelPad), with the wheel on: held, it opens the wheel; it is the
+        // wheel's then, not the game's, as a combined button's
+        int wp = item_wheel_on() ? config_live_item_wheel_pad() : PADB_NONE;
+        if (wp > PADB_NONE && wp < PADB_COUNT) {
+            if (wp >= PADB_RAW0) {
+                wheel_pad = joy && SDL_GetJoystickButton(joy, wp - PADB_RAW0);
+            } else if (wp == PADB_ZL || wp == PADB_ZR) {
+                taken |= wp == PADB_ZL ? TAKEN_ZL : TAKEN_ZR;
+                wheel_pad = SDL_GetGamepadAxis(pad, wp == PADB_ZL ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384;
+            } else {
+                taken |= 1ull << PAD_OF[wp];
+                wheel_pad = SDL_GetGamepadButton(pad, PAD_OF[wp]);
+            }
         }
         static const struct { SDL_GamepadButton sdl; int btn; } pad_buttons[] = {
             {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, BTN_L}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, BTN_R},
@@ -1886,6 +1959,14 @@ void host_input_update(void) {
         b = weapon_tree_buttons(b, lx, ly);
         if (weapon_tree_is_open()) lx = ly = rx = ry = 0, mouse_moved = false;
     }
+    // (1.2) the item wheel (runtime/item_wheel.h): its key or its controller button held opens it, the mouse or the right
+    // stick points, letting go picks; while it is open L, R, B and the d-pad's sides are its own. And the item picked used
+    {  // (a menu of the port's or the weapon tree open: held is nothing, and the wheel closes - item_wheel_input)
+        bool free = !overlay_menu_open() && !weapon_tree_is_open();
+        bool wheel_key = free && item_wheel_on() && bind_held(BIND_ITEM_WHEEL, false);
+        item_wheel_input(wheel_key || (free && wheel_pad), wheel_key && !wheel_pad, &b, &rx, &ry);
+        if (item_wheel_is_open()) mouse_moved = false;
+    }
     b |= touch_lock_buttons(b, mouse_moved || (int64_t)rx * rx + (int64_t)ry * ry > 12000LL * 12000);  // (round: as the game's)
     // (with the lock-on on, a bowgun's shot is aimed first, whatever fires it: runtime/touch.cpp; standing still, no stick
     // past a quarter, as 0.1.8 aimed it)
@@ -1961,6 +2042,7 @@ void host_input_update(void) {
     ed_was = ed;
     b &= ~ed_held;
     input_stage_menu_only(menu_only & b);
+    aim_stick(&rx, &ry);
     input_set(b, clamp_axis(lx), clamp_axis(ly), clamp_axis(rx), clamp_axis(ry));
     out_busy = b || lx || ly || rx || ry || rstick_hold;
 }

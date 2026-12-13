@@ -52,7 +52,7 @@
     [BIND_MINUS] = {SDL_SCANCODE_BACKSPACE}, [BIND_DPAD_UP] = {SDL_SCANCODE_UP}, [BIND_DPAD_DOWN] = {SDL_SCANCODE_DOWN}, \
     [BIND_DPAD_LEFT] = {SDL_SCANCODE_LEFT}, [BIND_DPAD_RIGHT] = {SDL_SCANCODE_RIGHT},                                 \
     [BIND_LSTICK] = DEFAULT_L3_KEYS, [BIND_RSTICK] = {SDL_SCANCODE_LALT, SDL_SCANCODE_RALT},                          \
-    [BIND_ITEM_LEFT] = {KEY_WHEEL_UP}, [BIND_ITEM_RIGHT] = {KEY_WHEEL_DOWN}}
+    [BIND_ITEM_LEFT] = {KEY_WHEEL_UP}, [BIND_ITEM_RIGHT] = {KEY_WHEEL_DOWN}, [BIND_ITEM_WHEEL] = {SDL_SCANCODE_G}}
 _Static_assert(BIND_COMBO15 - BIND_COMBO1 + 1 == TOUCH_COMBOS, "a keybind for each combined button");
 // (the screen's own size, full screen, on a phone and on a PC: the game at the display's resolution, not a smaller
 // picture made bigger)
@@ -523,15 +523,40 @@ static const char DEFAULT_INI[] =
     "ShowWeaponTree = On\n"
     "\n"
     "; The Hunter Arts' own buttons in a quest (1, 2, 3, as many as you have): a tap performs that art as a tap on its\n"
-    "; row of the HUD's panel does, with the controls of your Control Type. Move them in Customize controls and HUD\n"
+    "; row of the HUD's panel does, with the controls of your Control Type. A ring round each one fills with its charge;\n"
+    "; until it is full the button is faded and does nothing, ready the ring is green (1.2). Move them in Customize\n"
+    "; controls and HUD\n"
     "; Default: Off\n"
     "ShowArtButtons = Off\n"
+    "\n"
+    "; With ShowArtButtons On: the game's own Hunter Arts panel off the screen, for those who use the buttons (1.2)\n"
+    "; Default: Off\n"
+    "HideArtsPanel = Off\n"
     "\n"
     "; With StickRun On: the sprint lock's circle shown as a button of its own while you can run, where it is (above the\n"
     "; stick, or where Customize controls and HUD put it). A tap starts the run by itself, forward where the camera\n"
     "; looks; another tap, the stick, drawing the weapon or a menu end it. The MHXX, MH4U and MH3U ports' the same\n"
     "; Default: Off\n"
     "AutoRunButton = Off\n"
+    "\n"
+    "; The item wheel in a quest: your Item Pouch as a ring of eight, page by page as the pouch keeps it (each item always\n"
+    "; in the same direction: arrange the pouch to arrange the wheel). Its button (move it in Customize controls and HUD)\n"
+    "; held and slid to an item picks it on the item bar as you let go, a tap leaves it open for a tap on an item, and a\n"
+    "; long press on the item bar does the same as its button. With a keyboard, ItemWheelKey held (Keybinds): the mouse\n"
+    "; points; with a controller, ItemWheelPad's button held: the right stick points. Letting go picks\n"
+    "; Default: Off\n"
+    "ItemWheel = Off\n"
+    "\n"
+    "; With ItemWheel On: the item picked on the wheel is also used, as a tap on the item bar uses it (Y: with the weapon\n"
+    "; out, most weapons sheathe it first)\n"
+    "; Default: Off\n"
+    "ItemWheelUse = Off\n"
+    "\n"
+    "; With ItemWheel On: a controller's button that, held, opens the item wheel; the right stick points, L and R turn its\n"
+    "; page, letting go picks. That button is the wheel's then, not the game's. None, L3, R3, Minus, Guide, Misc,\n"
+    "; Paddle1 to Paddle4, Touchpad, A, B, X, Y, L, R, ZL, ZR, Plus, Up, Down, Left, Right\n"
+    "; Default: None\n"
+    "ItemWheelPad = None\n"
     "\n"
     "; On: the movement stick comes to where your thumb lands near it, and goes back to its place when you lift it. Off:\n"
     "; it stays where it is\n"
@@ -679,6 +704,7 @@ static const char DEFAULT_INI[] =
     "RightStickClick = Left Alt, Right Alt\n"
     "ItemLeft = Wheel Up\n"
     "ItemRight = Wheel Down\n"
+    "ItemWheelKey = G\n"
     "Combo1Key = None\n"
     "Combo2Key = None\n"
     "Combo3Key = None\n"
@@ -945,7 +971,7 @@ static const char DEFAULT_INI[] =
 #endif
     ;
 
-// (v11) heat_limit.txt beside the settings file (config.h config_heat_high)
+// (v11, 1.2) heat_limit.txt beside the settings file (config.h config_heat_limit)
 static void heat_limit_path(char *buf, size_t size) {
     char ini[1024];
     config_path(ini, sizeof ini);
@@ -953,21 +979,23 @@ static void heat_limit_path(char *buf, size_t size) {
     if (back && (!slash || back > slash)) slash = back;
     snprintf(buf, size, "%.*sheat_limit.txt", slash ? (int)(slash - ini + 1) : 0, ini);
 }
-int config_heat_high(void) {
+int config_heat_limit(void) {
     char path[1100], word[16] = {0};
     heat_limit_path(path, sizeof path);
     FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    if (!f) return HEAT_NORMAL;
     const int n = fscanf(f, "%15s", word);
     fclose(f);
-    return n == 1 && (!strcmp(word, "high") || !strcmp(word, "High") || !strcmp(word, "HIGH"));
+    if (n != 1) return HEAT_NORMAL;
+    for (char *c = word; *c; c++) *c = (char)tolower((unsigned char)*c);
+    return !strcmp(word, "high") ? HEAT_HIGH : !strcmp(word, "none") ? HEAT_NONE : HEAT_NORMAL;
 }
-int config_heat_high_store(int high) {
+int config_heat_limit_store(int level) {
     char path[1100];
     heat_limit_path(path, sizeof path);
     FILE *f = fopen(path, "w");
     if (!f) return 0;
-    const int ok = fputs(high ? "high\n" : "normal\n", f) >= 0;
+    const int ok = fputs(level == HEAT_HIGH ? "high\n" : level == HEAT_NONE ? "none\n" : "normal\n", f) >= 0;
     return fclose(f) == 0 && ok;
 }
 void config_path(char *buf, size_t size) {
@@ -1231,7 +1259,10 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Touch", "CameraRightHalf", touch_show[TB_CAM_RIGHT], false),  // (1.0.2, S-CAM)
     ON_OFF("Touch", "ShowWeaponTree", touch_show[TB_WEAPON_TREE], false),  // (1.0.2: runtime/weapon_tree.h)
     ON_OFF("Touch", "ShowArtButtons", touch_show[TB_ART_BUTTONS], false),  // (1.1, A13: runtime/touch.cpp C_ART1..3)
+    ON_OFF("Touch", "HideArtsPanel", touch_show[TB_HIDE_ARTS_HUD], false),  // (1.2: nvn/vulkan/exec.c)
     ON_OFF("Touch", "AutoRunButton", touch_show[TB_RUN_BUTTON], false),     // (1.1, A15: runtime/touch.cpp)
+    ON_OFF("Touch", "ItemWheel", touch_show[TB_ITEM_WHEEL], false),         // (1.2: runtime/item_wheel.h)
+    ON_OFF("Touch", "ItemWheelUse", touch_show[TB_WHEEL_USE], false),
 // (Combo<n>Pad: PADB_*'s order, config.h; 1.0.1.1's names first, as it wrote them; a version that doesn't know a name
 // reads None)
 #define COMBO_PADS "None,L3,R3,Minus,Guide,Misc,Paddle1,Paddle2,Paddle3,Paddle4,Touchpad,A,B,X,Y,L,R,ZL,ZR,Plus,Up,Down,Left,Right," \
@@ -1242,6 +1273,7 @@ const ConfigSetting g_settings[] = {
 #define COMBO_PAD(n) {"Touch", "Combo" #n "Pad", SET_CHOICE, F(touch_combo_pad[n - 1]), 0, 0, 0, COMBO_PADS, NULL, false, ERR_MISC}
     COMBO_PAD(7), COMBO_PAD(8), COMBO_PAD(9), COMBO_PAD(10), COMBO_PAD(11), COMBO_PAD(12), COMBO_PAD(13), COMBO_PAD(14),
     COMBO_PAD(15),  // (1.0.2: the buttons of 7 to 15 are only in the layout profiles)
+    {"Touch", "ItemWheelPad", SET_CHOICE, F(item_wheel_pad), 0, 0, 0, COMBO_PADS, NULL, false, ERR_MISC},  // (1.2)
     {"Touch", "CameraSpeed", SET_FLOAT, F(touch_camera), 0, 0.2f, 5.0f, NULL, NULL, false, ERR_VIEW},
     {"Touch", "CameraSmoothing", SET_INT, F(touch_cam_smooth), 0, 0, 100, NULL, NULL, false, ERR_MISC},
     {"Touch", "Opacity", SET_FLOAT, F(touch_opacity), 0, 0.2f, 1.0f, NULL, NULL, false, ERR_VIEW},
@@ -1254,6 +1286,7 @@ const ConfigSetting g_settings[] = {
     KEYS("Plus", BIND_PLUS), KEYS("Minus", BIND_MINUS), KEYS("DpadUp", BIND_DPAD_UP), KEYS("DpadDown", BIND_DPAD_DOWN),
     KEYS("DpadLeft", BIND_DPAD_LEFT), KEYS("DpadRight", BIND_DPAD_RIGHT), KEYS("LeftStickClick", BIND_LSTICK),
     KEYS("RightStickClick", BIND_RSTICK), KEYS("ItemLeft", BIND_ITEM_LEFT), KEYS("ItemRight", BIND_ITEM_RIGHT),
+    KEYS("ItemWheelKey", BIND_ITEM_WHEEL),  // (1.2)
     // (not "Combo1": [Touch] has that key, and a key names one setting whatever its section)
     KEYS("Combo1Key", BIND_COMBO1), KEYS("Combo2Key", BIND_COMBO2), KEYS("Combo3Key", BIND_COMBO3),
     KEYS("Combo4Key", BIND_COMBO4), KEYS("Combo5Key", BIND_COMBO5), KEYS("Combo6Key", BIND_COMBO6),
