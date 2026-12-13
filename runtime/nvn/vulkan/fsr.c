@@ -1510,7 +1510,7 @@ static NvnTexture *frame_mask(void) {
 
 // H -> H' scaled (frames without FSR). (A desktop's plain scaling keeps the player's MSAA: H brought up to date with
 // its multisampled image first, as anything that reads it is, exec.c vk_ms_resolve; nothing to do when it is)
-static void scale_to_stand(NvnTexture *h, NvnTexture *hs) {
+static void scale_to_stand(NvnTexture *h, NvnTexture *hs, VkFilter filter) {
     TexBackend *s = vk_tex(h, true), *d = hs->backend;
 #ifndef __ANDROID__
     vk_ms_resolve(s);
@@ -1519,7 +1519,7 @@ static void scale_to_stand(NvnTexture *h, NvnTexture *hs) {
     vk_full_barrier(cb);
     VkImageBlit r = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {(int32_t)s->width, (int32_t)s->height, 1}},
                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {(int32_t)d->width, (int32_t)d->height, 1}}};
-    vkCmdBlitImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r, VK_FILTER_LINEAR);
+    vkCmdBlitImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r, filter);
     vk_full_barrier(cb);
 }
 
@@ -1723,9 +1723,22 @@ static void hud_start(const char *why) {
                  (unsigned long long)g_present_count + 1, (void *)shot_taken);
         shot_taken = NULL;
     }
-    if (!frame_fsr && !((hud_fuse & 2) && vk_color_fill_later(hs->backend, vk_tex(g_h, true), 0))) {
-        scale_to_stand(g_h, hs);
-        if (hud_fuse & 2) vk_color_fill_check(hs->backend, vk_tex(g_h, true), 0);  // (the first time: the draw compared with it)
+    // (the PS1 filter's 15-bit colour, [Graphics] PS1Filter: the 3D picture dithered under the HUD. Scaled plainly, H at its
+    // own size before it is scaled, so the dots grow with the picture's pixels (Sharp: each a block); after FSR, its
+    // picture H'. Off: nothing)
+    const bool ps1 = vk_ps1_on(PS1_COLOUR);
+    if (ps1 && !frame_fsr) vk_ps1_dither(vk_tex(g_h, true));
+    // ([Display] UpscaleFilter Sharp, FSR off: the nearest pixels, by the blit always - the draw that can stand in for it,
+    // MHGU_PERF_HUDSTART_FUSE, is the linear blit's, and its first comparison is made against that one. 1.0.2, FSR1: FSR 1's
+    // EASU and RCAS instead, exec.c vk_fsr1_scale - never while FSR 3.1 runs, nor over the PS1 filter's blocks, nor for a
+    // picture as big as the HUD's or bigger; the blit where it can't run)
+    const int filter = plain_only ? config_live_upscale_sharp() : UPSCALE_SMOOTH;
+    const bool sharp = filter == UPSCALE_SHARP;
+    const bool fsr1 = !frame_fsr && UPSCALE_REBUILDS(filter) && !ps1 &&  // (v11: SGSR 1 too, its one pass)
+                      vk_fsr1_scale(vk_tex(g_h, true), hs->backend, config_live_fsr1_sharpness(), filter == UPSCALE_SGSR1);
+    if (!frame_fsr && !fsr1 && (sharp || !((hud_fuse & 2) && vk_color_fill_later(hs->backend, vk_tex(g_h, true), 0)))) {
+        scale_to_stand(g_h, hs, sharp ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        if ((hud_fuse & 2) && !sharp) vk_color_fill_check(hs->backend, vk_tex(g_h, true), 0);  // (the first time: the draw compared with it)
     }
     {  // every change between FSR and plain scaling, with the reason (always logged; at most 500 lines)
         static int last = -1, nlog;
@@ -2002,14 +2015,19 @@ NvnTexture *vk_fsr_present(NvnTexture *t) {
 
 void vk_fsr_init(void) {
 #ifdef __ANDROID__
-    if (!g_fsr_output[0] || (!g_config.fsr && !g_config.low_end)) return;
+    if (!g_fsr_output[0] || (!g_config.fsr && !g_config.low_end && !g_fsr_unavailable && !UPSCALE_REBUILDS(g_config.upscale_sharp)))
+        return;  // (1.0.2: UpscaleFilter FSR1's HUD at the screen's size, config.c fsr1_hud)
 #else  // (a desktop: config.c sets the output for plain scaling at any RenderScale below 100, Low-end mode or not)
     if (!g_fsr_output[0]) return;
 #endif
     rw = g_render_size[0], rh = g_render_size[1], ow = g_fsr_output[0], oh = g_fsr_output[1];
     logging = getenv("MHGU_FSR_LOG") != NULL;  // (plain scaling too: where the HUD starts)
     // (unset: 3; a Vulkan 1.1 driver by its GPU, device.c vk_v11_switches)
-    hud_fuse = getenv("MHGU_PERF_HUDSTART_FUSE") ? atoi(getenv("MHGU_PERF_HUDSTART_FUSE")) : vk_v11_switches() == V11_ALL ? 3 : 0;
+    // (1.1: a PowerVR's H' drawn too, not blitted: its transfer queue refused submissions, exec.c vk_exec_init)
+    hud_fuse = getenv("MHGU_PERF_HUDSTART_FUSE") ? atoi(getenv("MHGU_PERF_HUDSTART_FUSE"))
+               : vk_v11_switches() == V11_ALL                                         ? 3
+               : vk_gpu_powervr()                                                     ? 2
+                                                                                      : 0;
     if (hud_fuse) LOG("[perf] MHGU_PERF_HUDSTART_FUSE=%d\n", hud_fuse);
     if (!g_config.fsr) {  // (RenderScale below 100: config.c)
         plain_only = true;

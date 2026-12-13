@@ -121,7 +121,9 @@ const char *gpu_driver_shown(void);
 bool gpu_driver_surface(SDL_Window *win, VkInstance inst, VkSurfaceKHR *out);
 void gpu_driver_good(void);
 void gpu_driver_check(void);  // (the device made: the player's driver is the one running, or it is given up)
-#define make_surface() gpu_driver_surface(ui_window(), g_vk.inst, &g_vk.surface)
+void gpu_frame_rate_vote(SDL_Window *win, float fps);  // (fix1208: the surface's frame-rate vote, the FPS limit)
+// (each new surface: its frame-rate vote too, platform/android_gpu.c gpu_frame_rate_vote)
+#define make_surface() (gpu_driver_surface(ui_window(), g_vk.inst, &g_vk.surface) && (gpu_frame_rate_vote(ui_window(), config_live_fps()), true))
 #else
 #if defined(__APPLE__)
 typedef struct {
@@ -404,6 +406,23 @@ static void pick_device(void) {
 #endif
     g_vk.api12 = g_vk.props.apiVersion >= VK_API_VERSION_1_2 && instance_api >= VK_API_VERSION_1_2;
     LOG("[vk] using %s, driver %#x\n", g_vk.props.deviceName, g_vk.props.driverVersion);
+#ifdef __ANDROID__
+    {   // (config.c adreno_old_driver: the GPU of this start, for the next one's 3D size, which is set before the device)
+        extern bool gpu_driver_custom(void);
+        extern bool config_adreno_floor_missed(uint32_t vendor, uint32_t device, uint32_t api, uint32_t driver, bool custom);
+        mkdir("cache", 0755);
+        FILE *f = fopen("cache/gpu_last.txt", "w");
+        if (f) {
+            fprintf(f, "%x %x %x %d %x\n", g_vk.props.vendorID, g_vk.props.deviceID, g_vk.props.apiVersion, gpu_driver_custom() ? 1 : 0,
+                    g_vk.props.driverVersion);
+            fclose(f);
+        }
+        if (config_adreno_floor_missed(g_vk.props.vendorID, g_vk.props.deviceID, g_vk.props.apiVersion, g_vk.props.driverVersion,
+                                       gpu_driver_custom()))
+            LOG("[vk] AdrenoFix: this Adreno's system driver needs it: from the next start the 3D picture is "
+                "at least 720 lines tall\n");
+    }
+#endif
 }
 
 // ((debug) MHGU_HITCHLOG) VMA's device memory allocations, timed: its blocks and dedicated allocations
@@ -629,6 +648,39 @@ bool vk_gpu_powervr(void) {
     return v > 0;
 }
 
+// A Huawei Maleoon (its vendor id; its driver says it is Arm's): its compiler crashed building pipelines on three workers
+// at once in the MH4U port (a Maleoon 910 on driver B236: a SIGSEGV in libbishenggpucompiler, at 0:46 and at 3:44 into two
+// sessions; Discord, MH4U 1.0.2.5). Here it gets a PowerVR's one compile at a time on one worker, and nothing else of
+// a PowerVR's. MHGU_VK_MALEOON=1 / 0 says so for a test.
+bool vk_gpu_maleoon(void) {
+    static int v = -1;
+    if (v < 0 && g_vk.props.deviceName[0]) {
+        const char *e = getenv("MHGU_VK_MALEOON");
+        v = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x19E5 || strstr(g_vk.props.deviceName, "Maleoon") != NULL;
+    }
+    return v > 0;
+}
+
+// A PowerVR Rogue (GE8320 on a Helio P22 or P35, driver 1.11@5425693): vkQueueSubmit -2 four times in a row and FATAL,
+// its driver saying "RGXQueueTransfer failed (PVRSRV_ERROR_NOT_SUPPORTED)" for a copy ("Sub-command type 3"), at 0:38 to
+// 6 minutes into every session of two players (Discord: 1572650372432924723, 1575895010056994928, 1577864221000081539,
+// 1573265536006225991; 1.0.1.1 and 1.0.2). In the logs that show it, the submission before had given back 150 MB of the
+// vertex cache's idle ranges (280 to 320 of them) and a staging chunk in one turn. Why that driver refuses a copy then is
+// not known, and no phone here has that GPU: there the trims give idle memory back a little at a time (the vertex cache
+// VC_PVR_STEP, the staging ring one chunk, a turn every 2 s, exec.c), never all at once, unless a submission was refused
+// for memory (submit_again: all of it, as before). MHGU_VK_PVR_TRIM=0: as before there; =1: so on any GPU (a test aid).
+bool vk_pvr_gentle_trim(void) {
+    static int v = -1;
+    if (v < 0) {
+        if (!g_vk.props.deviceName[0]) return false;  // (no device chosen yet)
+        const char *e = getenv("MHGU_VK_PVR_TRIM");
+        v = e ? atoi(e) != 0 : vk_gpu_powervr() && strstr(g_vk.props.deviceName, "Rogue") != NULL;
+        if (v) LOG("[vk] %s: idle staging and vertex cache memory goes back a little at a time%s\n", g_vk.props.deviceName,
+                   e ? " (MHGU_VK_PVR_TRIM)" : "");
+    }
+    return v > 0;
+}
+
 #ifdef VOLK_H_
 static pthread_mutex_t compiler_lock = PTHREAD_MUTEX_INITIALIZER;
 static PFN_vkCreateShaderModule drv_create_module;
@@ -695,13 +747,14 @@ PFN_vkGetDeviceProcAddr vk_device_proc_addr(void) {
 
 static void one_compiler_install(void) {
 #ifdef VOLK_H_
-    if (!vk_gpu_powervr() || drv_create_graphics) return;
+    if (!(vk_gpu_powervr() || vk_gpu_maleoon()) || drv_create_graphics) return;
     drv_create_module = vkCreateShaderModule, vkCreateShaderModule = one_create_module;
     drv_create_graphics = vkCreateGraphicsPipelines, vkCreateGraphicsPipelines = one_create_graphics;
     drv_create_compute = vkCreateComputePipelines, vkCreateComputePipelines = one_create_compute;
     drv_cache_data = vkGetPipelineCacheData, vkGetPipelineCacheData = one_cache_data;
-    LOG("[vk] PowerVR: one shader / pipeline build at a time, on one worker (its compiler crashed building several at once)%s\n",
-        strstr(g_vk.props.deviceName, "PowerVR") ? "" : " (MHGU_VK_POWERVR)");
+    LOG("[vk] %s: one shader / pipeline build at a time, on one worker (its compiler crashed building several at once)%s\n",
+        vk_gpu_powervr() ? "PowerVR" : "Maleoon",
+        strstr(g_vk.props.deviceName, "PowerVR") || strstr(g_vk.props.deviceName, "Maleoon") ? "" : " (a test's variable)");
 #endif
 }
 
@@ -727,6 +780,19 @@ static const char *vendor_name(uint32_t v) {
     }
 }
 
+// (fix1208) The driver that made cache/vk_pipelines.bin, as a stamp: the vendor, the device, the whole pipeline cache UUID,
+// the driver's version, id, name and build text. The file begins with "MHGUVKPC" and the stamp, the driver's blob after
+// them; one of another driver (or of 1.0.2.6, which wrote the blob alone) is deleted at start, never given to the driver.
+// (Players back on the system's driver after one of their own got the error screen until they deleted the driver's cache
+// by hand, Discord 1579950869414420501: a blob whose header matches the device can come from another build of the
+// driver, and a driver may fail on it rather than refuse it.)
+static uint64_t pcache_stamp;
+static void pcache_stamp_mix(const void *data, size_t n) {
+    const unsigned char *p = data;
+    for (size_t i = 0; i < n; i++) pcache_stamp = (pcache_stamp ^ p[i]) * 0x100000001b3ull;
+}
+static const char PCACHE_MAGIC[8] = {'M', 'H', 'G', 'U', 'V', 'K', 'P', 'C'};
+
 static void log_device_info(VkExtensionProperties *ep, uint32_t ne) {
     const VkPhysicalDeviceProperties *p = &g_vk.props;
     uint32_t v = p->driverVersion;
@@ -747,6 +813,19 @@ static void log_device_info(VkExtensionProperties *ep, uint32_t ne) {
     bool have_drv = p->apiVersion >= VK_API_VERSION_1_2 || has_ext(ep, ne, "VK_KHR_driver_properties");
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = have_drv ? &drv : NULL};
     vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+    {   // (the pipeline cache's stamp: pcache_stamp above)
+        const uint32_t numbers[4] = {p->vendorID, p->deviceID, p->driverVersion, p->apiVersion};
+        pcache_stamp = 0xcbf29ce484222325ull;
+        pcache_stamp_mix(numbers, sizeof numbers);
+        pcache_stamp_mix(p->pipelineCacheUUID, VK_UUID_SIZE);
+        if (have_drv) {
+            const uint32_t id = (uint32_t)drv.driverID;
+            pcache_stamp_mix(&id, sizeof id);
+            pcache_stamp_mix(drv.driverName, strnlen(drv.driverName, sizeof drv.driverName));
+            pcache_stamp_mix("|", 1);
+            pcache_stamp_mix(drv.driverInfo, strnlen(drv.driverInfo, sizeof drv.driverInfo));
+        }
+    }
     if (have_drv)
         LOG("[vk] driver: id %d, \"%.*s\", \"%.*s\", conformance %u.%u.%u.%u\n", (int)drv.driverID,
             (int)sizeof drv.driverName, drv.driverName, (int)sizeof drv.driverInfo, drv.driverInfo, drv.conformanceVersion.major,
@@ -1062,6 +1141,19 @@ static void create_device(void) {
         if (fread(data, 1, sz, fp) != sz) sz = 0;
         fclose(fp);
     }
+    const char *other = NULL;  // (a file the driver never gets: pcache_stamp)
+    if (sz) {
+        uint64_t stamp = 0;
+        if (sz >= 16) memcpy(&stamp, (const char *)data + 8, 8);
+        if (sz < 16 || memcmp(data, PCACHE_MAGIC, 8)) other = "of an older version of the app";
+        else if (stamp != pcache_stamp) other = "of another driver";
+        if (other) {
+            sz = 0;
+            remove("cache/vk_pipelines.bin");
+        } else {
+            memmove(data, (const char *)data + 16, sz - 16), sz -= 16;
+        }
+    }
     VkPipelineCacheCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = sz, .pInitialData = data};
     bool taken = true;
     if (vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache) != VK_SUCCESS) {
@@ -1070,8 +1162,10 @@ static void create_device(void) {
     }
     free(data);
     if (no_driver_cache) LOG("[vk] the driver's pipeline cache disabled by MHGU_NO_VK_PIPELINE_CACHE\n");
-    else LOG("[vk] the driver's pipeline cache: %zu KB from the last run%s\n", sz >> 10,
-             !sz ? "" : taken ? "" : " (refused by the driver: begun empty)");
+    else LOG("[vk] the driver's pipeline cache: %zu KB from the last run%s%s%s\n", sz >> 10,
+        !sz ? "" : taken ? "" : " (refused by the driver: begun empty)", other ? " (the file was made " : "",
+        other ? (strcmp(other, "of another driver") ? "by an older version: deleted, begun empty)"
+                                                     : "by another driver: deleted, begun empty)") : "");
 }
 
 // (one write at a time: the background, the exit and the compile workers' saves, exec.c pcache_autosave)
@@ -1105,7 +1199,7 @@ static size_t pipeline_cache_write(void) {
         mkdir("cache", 0755);
         FILE *f = fopen("cache/vk_pipelines.bin.tmp", "wb");
         if (f) {
-            bool ok = fwrite(data, 1, sz, f) == sz;
+            bool ok = fwrite(PCACHE_MAGIC, 1, 8, f) == 8 && fwrite(&pcache_stamp, 1, 8, f) == 8 && fwrite(data, 1, sz, f) == sz;
             ok = !fclose(f) && ok;
             if (ok) { remove("cache/vk_pipelines.bin"); rename("cache/vk_pipelines.bin.tmp", "cache/vk_pipelines.bin"); }
             if (ok) kb = (sz >> 10) ? sz >> 10 : 1;
@@ -1179,7 +1273,10 @@ int vk_v11_switches(void) {
         LOG("[perf] a Vulkan 1.1 driver%s: %s\n", fam == V11_ALL ? " on an Adreno" : fam == V11_NONE ? " on a Mali" : "",
             fam == V11_ALL    ? "0.1.9's render switches on, as with a newer driver"
             : fam == V11_NONE ? "IPA, VSTRIM, DYNUBO, RODEPTH, SHADOW_CLEAR, FXAA_COPYDRAW and HUDSTART_FUSE off unless set"
-                              : "VSTRIM, DYNUBO, RODEPTH, SHADOW_CLEAR, FXAA_COPYDRAW and HUDSTART_FUSE off unless set");
+                              : vk_gpu_powervr()
+                                    ? "VSTRIM, DYNUBO, RODEPTH and SHADOW_CLEAR off unless set; FXAA_COPYDRAW and HUDSTART_FUSE's "
+                                      "H' on (a PowerVR: its transfer queue)"
+                                    : "VSTRIM, DYNUBO, RODEPTH, SHADOW_CLEAR, FXAA_COPYDRAW and HUDSTART_FUSE off unless set");
     }
     return fam;
 }

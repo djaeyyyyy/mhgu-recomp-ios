@@ -63,14 +63,16 @@ _Static_assert(BIND_COMBO15 - BIND_COMBO1 + 1 == TOUCH_COMBOS, "a keybind for ea
 #define CONFIG_DEFAULT_FXAA 1
 #endif
 #define CONFIG_DEFAULT_VALUES DISPLAY_BORDERLESS, CONFIG_DEFAULT_SIZE, 0, 0, 60, 0, 1, 1, CONFIG_DEFAULT_FXAA, FACE_POSITION, 39500, "", 0, 1, 1, {{1, 1, 1, 1}, 2}, 1.0f, 0.0f, 1.0f, UI_CENTER, 1, 100, 0, 0, 100, MENU_CONFIRM_ORIGINAL, 1, 0, FSR_NATIVE, 0.8f, 0.8f, 1, 0.9f, 1, FSR_UP_3, UPDATES_ON, 1, 1.0f, 0, COMBO_LENIENT, "", "", "/", FXAA_ORIGINAL, 0, DEFAULT_BINDS, THEME_HUNTER, 1, 1, 1, TOUCH_AUTO, 1, 1.0f, 0.8f, 100, 1, 1, 0, 1, 0, 1, \
-    1, 0, 1, 1, TOUCH_SHOW_DEFAULT, 0, {{0}}, {PADB_NONE}, "Auto", 0, 1, 1, 1, 0, 1, {{0}}, {{0}}, 0, 1.0f, 1, .end_wait_hold = 1.0f
+    1, 0, 1, 1, TOUCH_SHOW_DEFAULT, 0, {{0}}, {PADB_NONE}, "Auto", 0, 1, 1, 1, 0, 1, {{0}}, {{0}}, 0, 1.0f, 1, .end_wait_hold = 1.0f, .dof = 1, \
+    .mods_warning = 1, .stick_deadzone = 10
 // (in Config's order, config.h: a new field there needs its value here, in its place - shadows, adreno_fix, bloom, reverb before
 // touch_show: without them the touch buttons' defaults moved two places and most buttons were off; after touch_show the
 // thank-you not shown yet, then the combined buttons, none, gpu, the menu's hint not seen yet, the mouse in the game's
 // menus, the grass, the lock-on's buttons shown, the notice about playing online not shown yet, the pause in the menu, and
 // no hub server or matchmaking key remembered yet; the gyro's aim off, at its usual sensitivity; the effects drawn. The fields
 // after it are zero by default, with no value here: crossplay off, the rewards sent one at a time, as the game does, no
-// smoothing of a drag's turn and no camera shake)
+// smoothing of a drag's turn and no camera shake; but the end of the wait's hold, 1 s, by its name: config.h; so 1.1's depth
+// of field drawn, the notice about mods on, and a controller's dead zone of 10 %)
 Config g_config = {CONFIG_DEFAULT_VALUES};
 Config config_defaults(void) {
     Config c = {CONFIG_DEFAULT_VALUES};
@@ -117,11 +119,12 @@ static const char DEFAULT_INI[] =
     "RenderScale = 100\n"
     "\n"
     "; How a 3D picture smaller than the screen (RenderScale below 100, a smaller RenderResolution) is scaled up to it:\n"
-    "; Smooth (blended, softer), Sharp (nearest: each of its pixels a sharp block) or FSR1 (AMD FidelityFX Super\n"
-    "; Resolution 1: edges rebuilt and sharpened, the HUD drawn sharp over the 3D picture). Not used with FSR\n"
+    "; Smooth (blended, softer), Sharp (nearest: each of its pixels a sharp block), FSR1 (AMD FidelityFX Super\n"
+    "; Resolution 1: edges rebuilt and sharpened, the HUD drawn sharp over the 3D picture) or SGSR1 (Snapdragon Game\n"
+    "; Super Resolution 1: the same in one pass, lighter). Not used with FSR\n"
     "; Default: Smooth\n"
     "UpscaleFilter = Smooth\n"
-    "; With UpscaleFilter FSR1: how much it sharpens, between 0.0 and 1.0\n"
+    "; With UpscaleFilter FSR1 or SGSR1: how much it sharpens, between 0.0 and 1.0\n"
     "; Default: 0.8\n"
     "FSR1Sharpness = 0.8\n"
     "\n"
@@ -270,6 +273,8 @@ static const char DEFAULT_INI[] =
     "Contrast = 0\n"
     "Saturation = 0\n"
     "Gamma = 0\n"
+    "; Vignette: the picture's corners and edges darker, as a camera's lens, between 0 (off) and 100. Not in the presets\n"
+    "Vignette = 0\n"
     "; Presets (the menu's Colour page: Use, Save the current colour here, Clear): the seven above kept to come back to,\n"
     "; in their order (Hue, Temperature, Tint, Brightness, Contrast, Saturation, Gamma) separated by commas, as in\n"
     "; 10,-15,0,0,5,-20,0. Empty: nothing kept. Not the HDR output\n"
@@ -326,18 +331,37 @@ static const char DEFAULT_INI[] =
     "; Default: Off\n"
     "LowEnd = Off\n"
     "\n"
+#ifdef __ANDROID__
+    "; With LowEnd On and the 3D resolution below 100%: the size the HUD and the text are drawn at over the smaller 3D\n"
+    "; picture. Screen: sharp, at the screen's size (up to 720 lines or twice the 3D picture's). 720: at most 720 lines,\n"
+    "; lighter on a weak GPU with a big screen. With3D: in the 3D picture itself, as with LowEnd Off (the lightest, softer\n"
+    "; text). From the next start\n"
+    "; Default: Screen\n"
+    "LowEndHUD = Screen\n"
+    "\n"
+#endif
     "; The shadows of the hunters, monsters and scenery. Off: none, a little faster on a weak GPU\n"
     "; Default: On\n"
     "Shadows = On\n"
     "\n"
-    "; The glow around lights and the blur of what is far away (bloom and depth of field). Off: faster on a weak GPU\n"
+    "; The glow around lights (bloom). Off: a little faster on a weak GPU\n"
     "; Default: On\n"
     "Bloom = On\n"
+    "\n"
+    "; The blur of what is far away and out of focus (depth of field). Off: a little faster on a weak GPU; with Bloom off\n"
+    "; too, the passes both share are left out, faster still\n"
+    "; Default: On\n"
+    "DepthOfField = On\n"
     "\n"
     "; The grass fields of the maps, as the tall grass of the Marshland's area 8 (the plants that are part of a map's\n"
     "; ground stay). Off: faster where there is a lot of it on a weak GPU\n"
     "; Default: On\n"
     "Grass = On\n"
+    "\n"
+    "; The see-through plants right at the camera (leaves, ferns, grass). On: they fade away there and are not drawn, so\n"
+    "; a bush between the camera and the hunter no longer slows the game down on a weak GPU\n"
+    "; Default: Off\n"
+    "NearLeaves = Off\n"
     "\n"
     "; The game's particle effects: hits, sparks, fire, breath, dust, rain. Off: faster on a weak GPU, but the effects\n"
     "; that warn of a monster's attack go too\n"
@@ -346,6 +370,7 @@ static const char DEFAULT_INI[] =
     "\n"
     "; An Adreno GPU with a Vulkan 1.1 driver can show the 3D picture repeated in a grid below 720 lines without MSAA.\n"
     "; Auto keeps 2x MSAA there; Off leaves MSAA as set (faster, and some of those drivers look better without it)\n"
+    "; With a system driver older than Vulkan 1.1.128 Auto also draws the 3D picture at least 720 lines tall\n"
     "; Auto, Off\n"
     "AdrenoFix = Auto\n"
     "\n"
@@ -360,6 +385,10 @@ static const char DEFAULT_INI[] =
 #endif
     "; Default: Off\n"
     "ShowStats = Off\n"
+    "\n"
+    "; The FPS counter's size: Small, Medium or Large (its text 1.8, 2.6 or 3.4 % of the screen's height)\n"
+    "; Default: Medium\n"
+    "StatsSize = Medium\n"
     "\n"
     "[Controls]\n"
     "; Controller face button layout. Set to \"Label\" to reverse A/B and X/Y on XBox controllers to match the button prompts (not recommended)\n"
@@ -397,6 +426,11 @@ static const char DEFAULT_INI[] =
     "; Between 0 and 100\n"
     "; Default: 0\n"
     "CameraShake = 0\n"
+    "\n"
+    "; How far a controller's stick has to move before it counts (round, each stick scaled from there): more if your\n"
+    "; controller's sticks drift, less to feel the smallest movement. 0 to 30 (%). The MHXX, MH4U and MH3U ports' the same\n"
+    "; Default: 10\n"
+    "Deadzone = 10\n"
     "\n"
     "; The lock-on, as in the newer games: the camera keeps turning to the monster the game's Target Cam has chosen (or\n"
     "; the nearest), and a bow's or a bowgun's shot from a normal stance goes to it (the player's own aim, crouching fire\n"
@@ -483,10 +517,21 @@ static const char DEFAULT_INI[] =
     "ShowLockOn = On\n"
     "\n"
     "; The weapon tree's button, in the Smithy while it shows a weapon: a tap opens that weapon's tree (what you have, the\n"
-    "; weapons before it, the next ones as ?). The right stick's click opens it too. It is the port's own, not one of the\n"
-    "; game's buttons\n"
+    "; weapons before it, the next ones as ?). The right stick's click opens it too; Off, the click is the game's (and a\n"
+    "; mod's). It is the port's own, not one of the game's buttons\n"
     "; Default: On\n"
     "ShowWeaponTree = On\n"
+    "\n"
+    "; The Hunter Arts' own buttons in a quest (1, 2, 3, as many as you have): a tap performs that art as a tap on its\n"
+    "; row of the HUD's panel does, with the controls of your Control Type. Move them in Customize controls and HUD\n"
+    "; Default: Off\n"
+    "ShowArtButtons = Off\n"
+    "\n"
+    "; With StickRun On: the sprint lock's circle shown as a button of its own while you can run, where it is (above the\n"
+    "; stick, or where Customize controls and HUD put it). A tap starts the run by itself, forward where the camera\n"
+    "; looks; another tap, the stick, drawing the weapon or a menu end it. The MHXX, MH4U and MH3U ports' the same\n"
+    "; Default: Off\n"
+    "AutoRunButton = Off\n"
     "\n"
     "; On: the movement stick comes to where your thumb lands near it, and goes back to its place when you lift it. Off:\n"
     "; it stays where it is\n"
@@ -670,6 +715,11 @@ static const char DEFAULT_INI[] =
     "; Default: Off\n"
     "SyncSmallMonsters = Off\n"
     "\n"
+    "; Once a session, as the game first reaches the hub server, a notice names the mods and cheats on (the other hunters\n"
+    "; in the hub see what they change) and can turn the cheats off at once. It never stops you from going online\n"
+    "; Default: On\n"
+    "ModsWarning = On\n"
+    "\n"
     "; Crossplay with emulators, PC and phones: Off plays in this app's hubs (above). Rooms: the multiplayer rooms of\n"
     "; Eden, Citron, Sudachi, Suyu and yuzu (Room below). Ryujinx: Ryujinx's LDN servers (RyujinxServer below).\n"
     "; Everyone needs the game's version 1.4.0. While it is on the game plays as the original: no small monster\n"
@@ -774,6 +824,11 @@ static const char DEFAULT_INI[] =
     "; Each hit on a large monster shows its damage as a number over the monster, which rises and fades in a second\n"
     "; Default: Off\n"
     "DamageNumbers = Off\n"
+    "\n"
+    "; In the weapon tree (the Smithy's button), every upgrade of the line shows with its name, stats and materials,\n"
+    "; instead of only the next step as \"?\". Off: as the series does it, the upgrades you haven't reached hidden\n"
+    "; Default: Off\n"
+    "WeaponTreeReveal = Off\n"
     "\n"
     "; How big the damage numbers are: Small, Medium or Large (4, 7.5 or 10 % of the screen's height)\n"
     "; Default: Medium\n"
@@ -890,6 +945,31 @@ static const char DEFAULT_INI[] =
 #endif
     ;
 
+// (v11) heat_limit.txt beside the settings file (config.h config_heat_high)
+static void heat_limit_path(char *buf, size_t size) {
+    char ini[1024];
+    config_path(ini, sizeof ini);
+    const char *slash = strrchr(ini, '/'), *back = strrchr(ini, '\\');
+    if (back && (!slash || back > slash)) slash = back;
+    snprintf(buf, size, "%.*sheat_limit.txt", slash ? (int)(slash - ini + 1) : 0, ini);
+}
+int config_heat_high(void) {
+    char path[1100], word[16] = {0};
+    heat_limit_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    const int n = fscanf(f, "%15s", word);
+    fclose(f);
+    return n == 1 && (!strcmp(word, "high") || !strcmp(word, "High") || !strcmp(word, "HIGH"));
+}
+int config_heat_high_store(int high) {
+    char path[1100];
+    heat_limit_path(path, sizeof path);
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+    const int ok = fputs(high ? "high\n" : "normal\n", f) >= 0;
+    return fclose(f) == 0 && ok;
+}
 void config_path(char *buf, size_t size) {
     const char *e = getenv("MHGU_CONFIG");
     if (e && *e) { snprintf(buf, size, "%s", e); return; }
@@ -1027,7 +1107,7 @@ const ConfigSetting g_settings[] = {
     {"Display", "Resolution", SET_SIZE, F(width), F(height), 0, 0, "Desktop|auto", NULL, true, ERR_SIZE},
     {"Display", "RenderResolution", SET_SIZE, F(render_w), F(render_h), 0, 0, "Auto", NULL, true, ERR_SIZE},
     {"Display", "RenderScale", SET_INT, F(render_scale), 0, RENDER_SCALE_MIN, RENDER_SCALE_MAX, NULL, NULL, true, ERR_SIZE},
-    {"Display", "UpscaleFilter", SET_CHOICE, F(upscale_sharp), 0, 0, 0, "Smooth|linear|bilinear,Sharp|nearest|point,FSR1|easu", NULL,
+    {"Display", "UpscaleFilter", SET_CHOICE, F(upscale_sharp), 0, 0, 0, "Smooth|linear|bilinear,Sharp|nearest|point,FSR1|easu,SGSR1|sgsr", NULL,
      false, ERR_MISC},
     {"Display", "FSR1Sharpness", SET_FLOAT, F(fsr1_sharpness), 0, 0.0f, 1.0f, NULL, NULL, false, ERR_MISC},
     {"Display", "AspectRatio", SET_ASPECT, F(aspect_ratio), 0, 0.5f, 10.0f, NULL, NULL, true, ERR_ASPECT},
@@ -1065,6 +1145,7 @@ const ConfigSetting g_settings[] = {
     {"Colour", "Contrast", SET_INT, F(colour_contrast), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
     {"Colour", "Saturation", SET_INT, F(colour_saturation), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
     {"Colour", "Gamma", SET_INT, F(colour_gamma), 0, -100, 100, NULL, NULL, false, ERR_COLOUR},
+    {"Colour", "Vignette", SET_INT, F(vignette), 0, 0, 100, NULL, NULL, false, "Vignette must be 0 to 100."},  // (v11)
     {"Colour", "Preset1", SET_TEXT, F(colour_preset[0]), sizeof g_config.colour_preset[0], 0, 0, NULL, NULL, false, ERR_COLOUR},
     {"Colour", "Preset2", SET_TEXT, F(colour_preset[1]), sizeof g_config.colour_preset[1], 0, 0, NULL, NULL, false, ERR_COLOUR},
     {"Colour", "Preset3", SET_TEXT, F(colour_preset[2]), sizeof g_config.colour_preset[2], 0, 0, NULL, NULL, false, ERR_COLOUR},
@@ -1077,12 +1158,17 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Performance", "ShaderPrewarm", shader_prewarm, true),
     {"Performance", "LowEnd", SET_CHOICE, F(low_end), 0, 0, 0, "Off|false|no|0,On|true|yes|1,Toaster|tostadora|2,Brick|ladrillo|3", NULL, true,
      ERR_MISC},
+    // (fix1208) Low-end mode's HUD: at the screen's size (as before), at most 720 lines, or in the 3D picture (lowend_hud)
+    {"Performance", "LowEndHUD", SET_CHOICE, F(lowend_hud), 0, 0, 0, "Screen|sharp|full,720|light,With3D|3d|game", NULL, true,
+     ERR_MISC},
     ON_OFF("Performance", "Shadows", shadows, false),
     ON_OFF("Performance", "Grass", grass, false),
+    ON_OFF("Performance", "NearLeaves", near_leaves, false),  // (fix1208)
     ON_OFF("Performance", "Effects", effects, false),
 #ifndef MHGU_IOS
     ON_OFF("Performance", "Bloom", bloom, false),
 #endif
+    ON_OFF("Performance", "DepthOfField", dof, false),  // (v11, B4)
     {"Performance", "AdrenoFix", SET_CHOICE, F(adreno_fix), 0, 0, 0, "Auto,Off", NULL, true, ERR_MISC},
 #ifdef __ANDROID__
     ON_OFF("Performance", "ShowStats", show_stats, false),
@@ -1099,6 +1185,7 @@ const ConfigSetting g_settings[] = {
     {"Mouse", "MouseSensitivity", SET_FLOAT, F(mouse_sensitivity), 0, 0.1f, 10.0f, NULL, NULL, false, ERR_VIEW},
     ON_OFF("Controls", "PhoneRumble", phone_rumble, false),
     {"Controls", "CameraShake", SET_INT, F(camera_shake), 0, 0, 100, NULL, NULL, false, ERR_MISC},
+    {"Controls", "Deadzone", SET_INT, F(stick_deadzone), 0, 0, 30, NULL, NULL, false, ERR_MISC},
     ON_OFF("Controls", "LockOn", lock_on, false),
     ON_OFF("Controls", "GyroAim", gyro_aim, false),
     {"Controls", "GyroSensitivity", SET_FLOAT, F(gyro_sensitivity), 0, 0.2f, 3.0f, NULL, NULL, false, ERR_VIEW},
@@ -1143,6 +1230,8 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Touch", "SlideBoth", touch_show[TB_SLIDE_BOTH], false),
     ON_OFF("Touch", "CameraRightHalf", touch_show[TB_CAM_RIGHT], false),  // (1.0.2, S-CAM)
     ON_OFF("Touch", "ShowWeaponTree", touch_show[TB_WEAPON_TREE], false),  // (1.0.2: runtime/weapon_tree.h)
+    ON_OFF("Touch", "ShowArtButtons", touch_show[TB_ART_BUTTONS], false),  // (1.1, A13: runtime/touch.cpp C_ART1..3)
+    ON_OFF("Touch", "AutoRunButton", touch_show[TB_RUN_BUTTON], false),     // (1.1, A15: runtime/touch.cpp)
 // (Combo<n>Pad: PADB_*'s order, config.h; 1.0.1.1's names first, as it wrote them; a version that doesn't know a name
 // reads None)
 #define COMBO_PADS "None,L3,R3,Minus,Guide,Misc,Paddle1,Paddle2,Paddle3,Paddle4,Touchpad,A,B,X,Y,L,R,ZL,ZR,Plus,Up,Down,Left,Right," \
@@ -1177,6 +1266,7 @@ const ConfigSetting g_settings[] = {
     {"Multiplayer", "Key", SET_TEXT, F(ldn_key), sizeof g_config.ldn_key, 0, 0, NULL, NULL, false, ERR_SERVER},
     ON_OFF("Multiplayer", "SyncSmallMonsters", sync_small_monsters, true),
     ON_OFF("Multiplayer", "OnlineNoticeShown", online_notice, false),  // (written as the notice closes: settings_panel.cpp)
+    ON_OFF("Multiplayer", "ModsWarning", mods_warning, true),  // (1.1: the card about mods on, before going online)
     // crossplay with emulators (runtime/net/net.h: XPLAY_*, xroom.c, ryuldn.c)
     {"Multiplayer", "Crossplay", SET_CHOICE, F(crossplay), 0, 0, 0,
      "Off|no|false|0,Rooms|yuzu|eden|citron|sudachi|suyu|1,Ryujinx|ryubing|ldn|2", NULL, false, ERR_XPLAY},
@@ -1199,8 +1289,11 @@ const ConfigSetting g_settings[] = {
     {"Village Quests", "HubHP", SET_FACTOR, F(hp.village), 0, HP_SCALE_MIN, HP_SCALE_MAX, NULL, NULL, true, ERR_VILLAGE},
     ON_OFF("Quest Rewards", "SendAllRewards", send_all_rewards, false),  // (runtime/hle/rewards.c reads it as it acts)
     ON_OFF("Gathering", "GatherAll", gather_all, false),  // (runtime/hle/gather.c reads it as it acts)
+    {"Performance", "StatsSize", SET_CHOICE, F(stats_size), 0, 0, 0, "Small,Medium,Large", number_size_values, false,
+     ERR_MISC},
     ON_OFF("Hunting Aids", "MonstersOnMap", monsters_on_map, false),  // (runtime/hle/huntaids.c, each frame)
     ON_OFF("Hunting Aids", "DamageNumbers", damage_numbers, false),
+    ON_OFF("Hunting Aids", "WeaponTreeReveal", weapon_tree_reveal, false),  // (v11, D4)
     {"Hunting Aids", "DamageNumberSize", SET_CHOICE, F(number_size), 0, 0, 0, "Small,Medium,Large", number_size_values,
      false, ERR_MISC},
     {"Hunting Aids", "DamageNumberColour", SET_CHOICE, F(number_colour), 0, 0, 0,
@@ -1552,7 +1645,7 @@ bool config_help(const char *key, char *buf, size_t size) {
 
 static int desktop_w, desktop_h;
 static bool render_auto = true;
-static bool g_shadows_set, g_bloom_set;  // (the file says Shadows / Bloom: an older one doesn't, and LowEnd then takes them off)
+static bool g_shadows_set, g_bloom_set, g_dof_set;  // (the file says Shadows / Bloom: an older one doesn't, and LowEnd then takes them off)
 static bool g_lock_buttons_set;          // (it says LockOnButtons: one of 0.1.8 or before doesn't)
 
 static void set_key(const char *key, char *val, int line) {
@@ -1596,6 +1689,7 @@ static void set_key(const char *key, char *val, int line) {
     if (!s) { LOG("[config] line %d: unknown setting \"%s\" (ignored)\n", line, key); return; }
     if (s->field == offsetof(Config, shadows)) g_shadows_set = true;
     if (s->field == offsetof(Config, bloom)) g_bloom_set = true;
+    if (s->field == offsetof(Config, dof)) g_dof_set = true;
     if (s->field == offsetof(Config, lock_buttons)) g_lock_buttons_set = true;
     if (!config_parse(s, val, &g_config))
         LOG("[config] line %d: \"%s\" is not a value %s takes; using the default\n", line, val, key);
@@ -1664,8 +1758,15 @@ static void fit_aspect(int w, int h, float aspect, int *rw, int *rh) {
 // fsr.c vk_fsr_init: at the screen's size up to 720 lines or twice the 3D's, whichever is more. At a 2712x1220 screen's
 // whole size it drew 9 times the pixels of the 3D at 33%, and a phone with an Adreno 710 was slower with LowEnd than
 // without; Toaster: at most TOASTER_HUD_LINES, for the HUD, the game's last draw and the window's copy)
+// (fix1208) LowEndHUD: 720, at most 720 lines (Toaster's cap stays where lower); With3D, no HUD picture of its own: the
+// HUD is drawn into the 3D picture as without Low-end mode, and the whole frame is scaled up as it is shown (no pass)
 static void lowend_hud(int h, int tw, int th, float aspect) {
+    if (g_config.lowend_hud == LOWEND_HUD_3D) {
+        LOG("[lowend] LowEndHUD With3D: the HUD in the %d-line 3D picture, as without Low-end mode\n", h);
+        return;
+    }
     int ow, oh, cap = g_config.low_end >= LOW_END_TOASTER ? TOASTER_HUD_LINES : h * 2 > 720 ? h * 2 : 720;
+    if (g_config.lowend_hud == LOWEND_HUD_720 && cap > 720) cap = 720;
     if (th > cap) fit_aspect(tw * cap / th, cap, aspect, &ow, &oh);
     else fit_aspect(tw, th, aspect, &ow, &oh);
     g_fsr_output[0] = (uint32_t)ow, g_fsr_output[1] = (uint32_t)oh;
@@ -1727,6 +1828,47 @@ static void append_missing_sections(const char *path, const char *seen) {
     }
     if (o) fclose(o);
 }
+
+#ifdef __ANDROID__
+// [Performance] AdrenoFix (Auto) on an Adreno whose system driver is older than Vulkan 1.1.128 (an Adreno 512 on 1.1.87,
+// a Redmi Note 7): the 3D picture at least 720 lines tall (the screen's height on a shorter one). Below that whole frames
+// came out in one colour (white, black, blue, magenta) under the HUD, with 2x MSAA too (msaa_floor, device.c, is for the
+// 1.1.128 drivers' repeated picture); the MH4U and MH3U ports' Adreno fix draws those drivers at 3x the console's for the
+// same reason (coloured flashes below 720 lines on an Adreno 630 on 1.1.87, 4u-native #7). The size is set before the
+// device is made, so the GPU is the one the last start used (cache/gpu_last.txt, device.c pick_device): the first start on
+// such a phone says so in the log and the next one has it. A driver of the player's own (Turnip) has none of it.
+static bool g_adreno_floor_wanted, g_adreno_floor_applied;
+// (1.1) Also an Adreno 610 or 618 on its V@05xx system driver (Vulkan 1.1.128, a Qualcomm driver 512.502.0): the GPU device
+// lost below 720 lines, at 396x182 and 1200x540 in this port's logs, and in the MH4U, MH3U and MHXX ports' at 1x and 2x the
+// console's (27 logs, all on V@0502), never at their 3x floor (720 lines); none on its V@0615 drivers
+static bool adreno_old_driver(uint32_t vendor, uint32_t device, uint32_t api, uint32_t driver, bool custom) {
+    if (vendor != 0x5143u || custom) return false;
+    if (api < ((1u << 22) | (1u << 12) | 128u)) return true;
+    bool lost_below_720 = (device >> 8) == 0x060100u || (device >> 8) == 0x060108u;  // (the 610's 0x6010001, the 618's 0x6010800)
+    return lost_below_720 && api < (1u << 22 | 2u << 12) && (driver >> 22) == 512u && ((driver >> 12) & 0x3ffu) < 600u;
+}
+static void adreno_floor(int tw, int th, float aspect, int *w, int *h) {
+    int target = th < 720 ? th : 720;
+    if (g_config.adreno_fix || *h >= target) return;  // (AdrenoFix Off, or tall enough already)
+    g_adreno_floor_wanted = true;
+    unsigned vendor = 0, device = 0, api = 0, driver = 0;
+    int custom = 1;
+    FILE *f = fopen("cache/gpu_last.txt", "r");
+    bool known = f && fscanf(f, "%x %x %x %d %x", &vendor, &device, &api, &custom, &driver) >= 4;  // (the driver: 1.1 on)
+    if (f) fclose(f);
+    if (!known || !adreno_old_driver(vendor, device, api, driver, custom != 0)) return;
+    int sw = *w, sh = *h;
+    fit_aspect(tw * target / th, target, aspect, w, h);
+    g_adreno_floor_applied = true;
+    LOG("[config] AdrenoFix: the 3D picture at %dx%d, not %dx%d: an Adreno (%x) on its system driver (Vulkan %u.%u.%u, V@%04u) "
+        "shows whole frames in one colour or loses the GPU below 720 lines\n", *w, *h, sw, sh, device, api >> 22,
+        (api >> 12) & 0x3ffu, api & 0xfffu, (driver >> 12) & 0x3ffu);
+}
+// (device.c) this start's GPU wants the floor and this start's size was set without it (the first start, or another GPU)
+bool config_adreno_floor_missed(uint32_t vendor, uint32_t device, uint32_t api, uint32_t driver, bool custom) {
+    return adreno_old_driver(vendor, device, api, driver, custom) && g_adreno_floor_wanted && !g_adreno_floor_applied;
+}
+#endif
 
 void config_load(void) {
     char path[1100];
@@ -1797,6 +1939,7 @@ void config_load(void) {
     if (f && !g_shadows_set && g_config.low_end >= LOW_END_TOASTER) g_config.shadows = 0;
 #endif
     if (f && !g_bloom_set && g_config.low_end) g_config.bloom = 0;  // (LowEnd alone left the bloom out up to 0.1.6)
+    if (f && !g_dof_set) g_config.dof = g_config.bloom;  // (v11: up to 1.0.2.7 one switch, Bloom, was both)
     // (L and the target button, off by default up to 0.1.8, when a tap on the target camera's icon turned the lock-on: the
     // icons take no taps now, so a file of then gets both, once; the next save writes LockOnButtons and keeps the choice)
     if (f && (!g_lock_buttons_set || !g_config.lock_buttons)) {
@@ -1860,7 +2003,9 @@ void config_load(void) {
     // MHGU_SHADOWS=0|1, MHGU_BLOOM=0|1, MHGU_GRASS=0|1, MHGU_FPS_LIMIT=<fps>; not saved)
     if ((e = getenv("MHGU_LOWEND"))) g_config.low_end = atoi(e) < 0 ? 0 : atoi(e) > LOW_END_BRICK ? LOW_END_BRICK : atoi(e);
     if ((e = getenv("MHGU_BLOOM"))) g_config.bloom = atoi(e) != 0, config_live_test(&g_config);
+    if ((e = getenv("MHGU_DOF"))) g_config.dof = atoi(e) != 0, config_live_test(&g_config);  // (v11, tests)
     if ((e = getenv("MHGU_GRASS"))) g_config.grass = atoi(e) != 0, config_live_test(&g_config);
+    if ((e = getenv("MHGU_NEARLEAVES"))) g_config.near_leaves = atoi(e) != 0, config_live_test(&g_config);  // (tests)
     if ((e = getenv("MHGU_EFFECTS"))) g_config.effects = atoi(e) != 0, config_live_test(&g_config);
     if ((e = getenv("MHGU_FPS_LIMIT")) && atoi(e) >= FPS_MIN && atoi(e) <= FPS_MAX) g_config.fps = atoi(e), config_live_test(&g_config);
     if ((e = getenv("MHGU_SCALE")) && atoi(e) >= 10 && atoi(e) <= RENDER_SCALE_MAX) g_config.render_scale = atoi(e);
@@ -1928,6 +2073,7 @@ void config_load(void) {
             fit_aspect(tw * 720 / th, 720, aspect, &w, &h);
             if (h != 720) w = sw, h = sh;  // (the picture's shape gave another height: as it was)
         }
+        adreno_floor(tw, th, aspect, &w, &h);
 #endif
         if (s < 100) LOG("[config] RenderScale %d%%: the 3D picture at %dx%d (screen %dx%d)\n", s, w, h, tw, th);
         if (s > 100)  // (1.0.2, S11: the whole frame drawn bigger and scaled down as it is shown; no HUD of its own, FSR or filter)
@@ -1935,7 +2081,7 @@ void config_load(void) {
                 "the player's own risk)\n", s, w, h, tw, th);
 #ifdef __ANDROID__
         if (g_config.low_end && !g_config.fsr && s < 100) lowend_hud(h, tw, th, aspect);
-        else if (g_config.upscale_sharp == UPSCALE_FSR1 && !g_config.fsr && s < 100) fsr1_hud(w, h, tw, th, aspect);
+        else if (UPSCALE_REBUILDS(g_config.upscale_sharp) && !g_config.fsr && s < 100) fsr1_hud(w, h, tw, th, aspect);
 #else
         // (a desktop, any RenderScale below 100 with or without Low-end mode: the HUD and the text stay sharp over the
         // smaller 3D picture, drawn at the screen's whole size (fsr.c's plain scaling, vk_fsr_init). A PC's GPU affords
@@ -1969,9 +2115,10 @@ void config_load(void) {
             LOG("[config] RenderResolution %dx%d is not the picture's shape (%.3f): using %dx%d\n", g_config.render_w,
                 g_config.render_h, aspect, w, h);
 #ifdef __ANDROID__
+        adreno_floor(tw, th, aspect, &w, &h);
         LOG("[config] RenderResolution: the 3D picture at %dx%d (screen %dx%d)\n", w, h, tw, th);
         if (g_config.low_end && !g_config.fsr && h < th) lowend_hud(h, tw, th, aspect);  // (as a percent's)
-        else if (g_config.upscale_sharp == UPSCALE_FSR1 && !g_config.fsr && h < th) fsr1_hud(w, h, tw, th, aspect);
+        else if (UPSCALE_REBUILDS(g_config.upscale_sharp) && !g_config.fsr && h < th) fsr1_hud(w, h, tw, th, aspect);
 #endif
     }
     {   // ([Display] UpscaleFilter's: FSR off and a 3D picture smaller than at 100%, what the filter scales up; the HUD at
@@ -1982,7 +2129,7 @@ void config_load(void) {
         g_scaled_3d = !g_config.fsr && (w < fw || h < fh);
         if (g_scaled_3d && g_config.upscale_sharp == UPSCALE_SHARP)
             LOG("[config] UpscaleFilter Sharp: the %dx%d 3D picture scaled up by its nearest pixels\n", w, h);
-        if (g_scaled_3d && g_config.upscale_sharp == UPSCALE_FSR1)
+        if (g_scaled_3d && UPSCALE_REBUILDS(g_config.upscale_sharp))
             LOG("[config] UpscaleFilter FSR1: the %dx%d 3D picture scaled up by FSR 1 (EASU, then RCAS at %.2f) under the "
                 "HUD\n", w, h, g_config.fsr1_sharpness);
     }

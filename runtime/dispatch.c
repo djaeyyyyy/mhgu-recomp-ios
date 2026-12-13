@@ -5,10 +5,13 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "forge.h"
 #include "gamelib.h"
 #include "hle.h"
 #include "interp.h"
 #include "kernel.h"
+#include "romfs.h"
+#include "verify.h"
 
 typedef struct { const uint32_t *addrs; const GuestFn *fns; uint32_t count, lo, hi; } FnTable;
 static FnTable tables[2];
@@ -99,7 +102,14 @@ uint32_t hle_alloc(uint32_t size) {
     pthread_mutex_lock(&m);
     uint32_t a = hle_next;
     hle_next += (size + 63) & ~63u;
-    if (hle_next > HLE_HEAP + HLE_HEAP_SIZE) FATAL("HLE heap exhausted\n");
+    if (hle_next > HLE_HEAP + HLE_HEAP_SIZE) FATAL("HLE heap exhausted (%u MB)\n", HLE_HEAP_SIZE >> 20);
+    // (1.1: its use in the log at every 4 MiB - 14 MB of it went to the plugins' first region, runtime/rt.h, and Forge
+    // plugins' ImGui copies live here too)
+    static uint32_t said;
+    if ((hle_next - HLE_HEAP) >> 22 > said) {
+        said = (hle_next - HLE_HEAP) >> 22;
+        LOG("[hle] the HLE heap: %u MiB used of %u\n", (hle_next - HLE_HEAP) >> 20, HLE_HEAP_SIZE >> 20);
+    }
     pthread_mutex_unlock(&m);
     plat_commit(GUEST_BASE + a, size);
     memset(G2H(a), 0, size);
@@ -437,6 +447,34 @@ void dispatch_thread_done(Cpu *c) {  // (its thread has left the guest's code fo
 static GuestFn dispatch_slow2(Cpu *c, DEntry *dcache);
 static void dstats_count(Cpu *c, int what);
 
+// (fix1208) What went wrong, for the error screen (rt_fatal_trace: plat_fatal_notice_why), when the runtime knows it
+static const char *g_fatal_why;
+
+// A jump to address 0 ("no function at 0", 4+ reports a release): the game called a function of something it loaded
+// that isn't there, nearly always a file of the game's or of a mod's that is missing, empty or cut short (9360 empty
+// files; a mod short of 24; a Forge plugin asking for a file no mod has), or a mod made for another version. The report
+// says which files the game read last, the ones the quick check found cut short, and the mods and plugins on, and the
+// error screen tells the player what to do (plat_fatal_notice_why "null_call", "null_call_cut", "null_call_mods").
+static void null_call_note(void) {
+    LOG("[crash] the game called a function at 0: something it loaded isn't there, most likely one of its files or a mod's, "
+        "missing, empty or cut short (or a mod made for another version)\n");
+    const char *last[6];
+    int nl = romfs_last_reads(last, 6);
+    for (int i = 0; i < nl; i++) LOG("[crash]   the game's file read %s: %s\n", i ? "before" : "last", last[i]);
+    char first[256] = "";
+    int empty = 0, cut = 0;  // (iOS fork: verify_quick_cut not present)
+    if (cut > 0)
+        LOG("[crash]   the game folder's copy is incomplete: %d file(s) cut short, %d of them empty; the first: %s\n", cut,
+            empty, first);
+    else if (cut < 0)
+        LOG("[crash]   the game folder's quick check had not finished\n");
+    const char *mods[16], *plugins[16];
+    int nm = romfs_mods(mods, 16), np = forge_plugin_titles(plugins, 16);
+    for (int i = 0; i < nm; i++) LOG("[crash]   a mod over the game's files: %s\n", mods[i]);
+    for (int i = 0; i < np; i++) LOG("[crash]   a Forge plugin: %s\n", plugins[i]);
+    g_fatal_why = cut > 0 ? "null_call_cut" : nm || np ? "null_call_mods" : "null_call";
+}
+
 static GuestFn dispatch_slow(Cpu *c, DEntry *dcache) {
     if (dispatch_v2()) return dispatch_slow2(c, dcache);
     uint32_t pc = c->pc;
@@ -460,6 +498,7 @@ static GuestFn dispatch_slow(Cpu *c, DEntry *dcache) {
     if (!f) {
         uint32_t off;
         const char *s = loader_symbol_at(c->r[14], &off);
+        if (!pc) null_call_note();
         FATAL("no function at %x (lr=%x %s+%x)\n", pc, c->r[14], s ? s : "?", off);
     }
     unsigned h = (pc >> 2) & (DCACHE - 1);
@@ -539,6 +578,7 @@ static GuestFn dispatch_slow2(Cpu *c, DEntry *dcache) {
         if (!f) {
             uint32_t off;
             const char *s = loader_symbol_at(c->r[14], &off);
+            if (!pc) null_call_note();
             FATAL("no function at %x (lr=%x %s+%x)\n", pc, c->r[14], s ? s : "?", off);
         }
     }
@@ -620,6 +660,7 @@ void rt_fatal_trace(void) {
                     c->r[i + 2], i + 3, c->r[i + 3]);
     }
     fflush(stderr);
+    if (g_fatal_why) fprintf(stderr, "[crash] reason: %s\n", g_fatal_why);
     plat_fatal_notice();
     signal(SIGABRT, SIG_DFL);
     abort();

@@ -95,6 +95,9 @@ void touch_hud_front(void);  // (render thread) and it is the front end's (the t
 // (render thread) a model drawn in a window of the game's this frame (the smithy's weapon, the item box's hunter: a
 // depth-tested draw in a viewport smaller than the picture), which the game turns with the sticks
 void touch_hud_preview(void);
+// (render thread, fix1208) a row of the training advice's button guide drawn this frame: 0 Close (A), 1 Toggle Display
+// (X). The second alone, no menu window: the advice hidden with X, the hunter still held (runtime/touch.cpp)
+void touch_hud_guide(int row);
 // (any thread) where a part (HP_*) was drawn last, in display pixels, its art and a margin: x0, y0, x1, y1. Moved or
 // not, the touch controls shown or not; false while it isn't drawn (no hunt, a menu over it, a cutscene)
 bool touch_hud_zone(int part, float display_w, float display_h, float rect[4]);
@@ -112,6 +115,13 @@ bool touch_profile_use(int n);
 bool touch_profile_store(int n);
 bool touch_profile_new(int n, int kind);
 bool touch_profile_clear(int n);
+// (1.1, A10) A profile's name, the player's: "" none; and named so at once, its file written (false: an editor open, an
+// empty slot, the file not written)
+void touch_profile_name(int n, char *out, size_t size);
+bool touch_profile_set_name(int n, const char *name);
+// (1.1, A2) the aim's pitch turned by deg (a gun's or a bow's own aim: hle/mousecam.c aim_pitch takes it each update), for
+// the drag's and the gyro's up and down while it aims (host_input.c mouse_update)
+void touch_aim_pitch_add(float deg);
 // (1.0.2, S2) The combined buttons of the layout profile in use (k: 0 to TOUCH_COMBOS - 1): the game's buttons each presses
 // (any thread; config_combo_mask's bits), as text ("A+X", "" none), and changed at once, the layout in use and its
 // profile's file written (false: an editor open, or the profile's file not written: the save folder not reached)

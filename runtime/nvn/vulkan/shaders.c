@@ -326,6 +326,57 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(location = 0) out vec4 o;\n"
                "void main() { o = vec4(texture(t, uv).rgb, 1.0); }\n";
     }
+    // present.frag with the colour filter ([Colour], runtime/colour_filter.h; exec.c vk_present_draw), and present.hdr with
+    // it and the HDR output's encoding (HDR10: BT.2020, SMPTE ST 2084). Push constants after the vertex stage's 32 bytes:
+    // the filter's three rows (rgb weights, offset), g.x its gamma exponent; h (HDR): x the paper white in 10000s of nits,
+    // y where the SDR white goes (in paper whites), z the knee above which the picture's light is spread up to y; s (the PS1
+    // filter's scanlines, [Graphics] PS1Filter; x 0: none): y the picture's lines, darker by up to w between them, z the field
+    // (1: a quarter of w less, on every other picture: the flicker, as MH4U for Android's); g.y (v11, [Colour] Vignette): the
+    // vignette's darkening at the corners (0: none), g.z the picture's width over its height (runtime/vignette.h's rule)
+    if (!strcmp(name, "present.color") || !strcmp(name, "present.hdr")) {
+        *stage = STAGE_FRAGMENT;
+        if (name[8] == 'c')
+            return "#version 450\n"
+                   "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+                   "layout(location = 0) in vec2 uv;\n"
+                   "layout(location = 0) out vec4 o;\n"
+                   "layout(push_constant) uniform P { layout(offset = 32) vec4 r0; vec4 r1; vec4 r2; vec4 g; vec4 h; vec4 s; } pc;\n"
+                   "void main() {\n"
+                   "  vec4 c = vec4(pow(max(texture(t, uv).rgb, vec3(0.0)), vec3(pc.g.x)), 1.0);\n"
+                   "  vec3 s = clamp(vec3(dot(pc.r0, c), dot(pc.r1, c), dot(pc.r2, c)), 0.0, 1.0);\n"
+                   "  if (pc.s.x > 0.5) s *= 1.0 - (0.5 - 0.5 * cos(6.2831853 * uv.y * pc.s.y)) * pc.s.w * (1.0 - 0.25 * pc.s.z);\n"
+                   "  if (pc.g.y > 0.0) {\n"  // (v11: the vignette, g.y its strength, g.z the picture's width over its height)
+                   "    vec2 q = (uv - 0.5) * vec2(pc.g.z, 1.0);\n"
+                   "    float t = clamp((length(q) / length(vec2(pc.g.z, 1.0) * 0.5) - 0.4) / 0.6, 0.0, 1.0);\n"
+                   "    s *= 1.0 - pc.g.y * t * t * (3.0 - 2.0 * t);\n"
+                   "  }\n"
+                   "  o = vec4(s, 1.0);\n"
+                   "}\n";
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(location = 0) in vec2 uv;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "layout(push_constant) uniform P { layout(offset = 32) vec4 r0; vec4 r1; vec4 r2; vec4 g; vec4 h; vec4 s; } pc;\n"
+               "vec3 pq(vec3 l) {\n"
+               "  vec3 p = pow(max(l, vec3(0.0)), vec3(0.1593017578125));\n"
+               "  return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375));\n"
+               "}\n"
+               "void main() {\n"
+               "  vec4 c = vec4(pow(max(texture(t, uv).rgb, vec3(0.0)), vec3(pc.g.x)), 1.0);\n"
+               "  vec3 s = clamp(vec3(dot(pc.r0, c), dot(pc.r1, c), dot(pc.r2, c)), 0.0, 1.0);\n"
+               "  if (pc.s.x > 0.5) s *= 1.0 - (0.5 - 0.5 * cos(6.2831853 * uv.y * pc.s.y)) * pc.s.w * (1.0 - 0.25 * pc.s.z);\n"
+               "  if (pc.g.y > 0.0) {\n"  // (v11: the vignette, g.y its strength, g.z the picture's width over its height)
+               "    vec2 q = (uv - 0.5) * vec2(pc.g.z, 1.0);\n"
+               "    float t = clamp((length(q) / length(vec2(pc.g.z, 1.0) * 0.5) - 0.4) / 0.6, 0.0, 1.0);\n"
+               "    s *= 1.0 - pc.g.y * t * t * (3.0 - 2.0 * t);\n"
+               "  }\n"
+               "  vec3 l = pow(s, vec3(2.2));\n"  // (the light, in paper whites: an SDR screen's gamma)
+               "  float m = max(l.r, max(l.g, l.b));\n"
+               "  if (m > pc.h.z) { float x = (m - pc.h.z) / (1.0 - pc.h.z); l *= (m + (pc.h.y - 1.0) * x * x) / m; }\n"
+               "  l = mat3(0.6274039, 0.0690973, 0.0163914, 0.3292830, 0.9195404, 0.0880133, 0.0433131, 0.0113623, 0.8955953) * l;\n"
+               "  o = vec4(pq(l * pc.h.x), 1.0);\n"
+               "}\n";
+    }
     if (!strcmp(name, "clear.vert")) {
         *stage = STAGE_VERTEX;
         return "#version 450\n"
@@ -373,6 +424,223 @@ static const char *builtin_src(const char *name, int *stage) {
                  "layout(location = %d) out vec4 o;\n"
                  "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy), 0); }\n", atoi(name + 10));
         return buf;
+    }
+    // ps1.frag (the PS1 filter's 3D picture, exec.c vk_ps1_dither), the picture copied back as the console's TV showed it:
+    //  - on a grid of about 240 lines (PS1_LINES): each virtual pixel k x k of the picture's (k = its height / 240, a whole
+    //    number, 1 at the least) takes the colour at its centre, so the dots and the colour steps are as big as the
+    //    console's (at full resolution they were too fine to see);
+    //  - the colours of a TV of then: PS1_SATURATION more saturated (around the luma) and PS1_CONTRAST more contrast
+    //    (around the middle grey);
+    //  - each channel to 5 bits (32 levels) with a 4x4 ordered dither on the virtual pixels: the Bayer matrix's threshold,
+    //    (m + 0.5) / 16, added before rounding down. Black and white stay as they are.
+    // (The MH4U port's filter uses the same grid and amounts)
+    if (!strcmp(name, "ps1.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "#define PS1_LINES 240\n"
+               "#define PS1_SATURATION 1.35\n"
+               "#define PS1_CONTRAST 1.15\n"
+               "const float bayer[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0,\n"
+               "                                  3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);\n"
+               "void main() {\n"
+               "  ivec2 size = textureSize(t, 0);\n"
+               "  int k = max(1, size.y / PS1_LINES);\n"
+               "  ivec2 v = ivec2(gl_FragCoord.xy) / k;\n"
+               "  vec4 c = texelFetch(t, min(v * k + k / 2, size - 1), 0);\n"
+               "  vec3 x = clamp(c.rgb, 0.0, 1.0);\n"
+               "  x = mix(vec3(dot(x, vec3(0.299, 0.587, 0.114))), x, PS1_SATURATION);\n"
+               "  x = clamp((x - 0.5) * PS1_CONTRAST + 0.5, 0.0, 1.0);\n"
+               "  float d = (bayer[(v.y & 3) * 4 + (v.x & 3)] + 0.5) / 16.0;\n"
+               "  o = vec4(floor(x * 31.0 + d) / 31.0, c.a);\n"
+               "}\n";
+    }
+    // FSR 1 (1.0.2, [Display] UpscaleFilter FSR1: exec.c vk_fsr1_scale), the GLSL of AMD FidelityFX Super Resolution 1.0's
+    // ffx_fsr1.h (github.com/GPUOpen-Effects/FidelityFX-FSR, MIT, THIRD_PARTY_NOTICES), its 32-bit paths, with the same
+    // numbers and approximations, each pass a full-screen triangle drawn into its target:
+    //  - fsr1_easu.frag (FsrEasuF): the 3D picture scaled up to the target, a 12-tap Lanczos-like kernel turned along the
+    //    local edge and stretched with it, clamped to its 4 nearest pixels (no ringing). pc.c0..c3: FsrEasuCon's numbers,
+    //    whole picture in, whole target out. Alpha: the bilinear one, as the plain blit's;
+    //  - fsr1_rcas.frag (FsrRcasF, without FSR_RCAS_DENOISE): robust contrast-adaptive sharpening of EASU's picture, the
+    //    5-tap cross's lobe solved so that nothing clips. pc.c.x: FsrRcasCon's sharpness, exp2(-stops). Alpha kept.
+    // Both read the picture as it is stored (the game's gamma-encoded colours: FSR 1's perceptual space)
+    if (!strcmp(name, "fsr1_easu.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(push_constant) uniform P { vec4 c0; vec4 c1; vec4 c2; vec4 c3; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "float rcp_lo(float a) { return uintBitsToFloat(0x7ef07ebbu - floatBitsToUint(a)); }\n"
+               "float rsq_lo(float a) { return uintBitsToFloat(0x5f347d74u - (floatBitsToUint(a) >> 1u)); }\n"
+               "void tap(inout vec3 ac, inout float aw, vec2 off, vec2 dir, vec2 len, float lob, float clp, vec3 c) {\n"
+               "  vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.x * -dir.y + off.y * dir.x) * len;\n"
+               "  float d2 = min(v.x * v.x + v.y * v.y, clp);\n"
+               "  float wb = 2.0 / 5.0 * d2 - 1.0, wa = lob * d2 - 1.0;\n"
+               "  wb *= wb; wa *= wa;\n"
+               "  wb = 25.0 / 16.0 * wb - (25.0 / 16.0 - 1.0);\n"
+               "  float w = wb * wa;\n"
+               "  ac += c * w; aw += w;\n"
+               "}\n"
+               "void set(inout vec2 dir, inout float len, float w, float la, float lb, float lc, float ld, float le) {\n"
+               "  float dc = ld - lc, cb = lc - lb;\n"
+               "  float lenx = rcp_lo(max(abs(dc), abs(cb)));\n"
+               "  float dirx = ld - lb;\n"
+               "  dir.x += dirx * w;\n"
+               "  lenx = clamp(abs(dirx) * lenx, 0.0, 1.0); lenx *= lenx;\n"
+               "  len += lenx * w;\n"
+               "  float ec = le - lc, ca = lc - la;\n"
+               "  float leny = rcp_lo(max(abs(ec), abs(ca)));\n"
+               "  float diry = le - la;\n"
+               "  dir.y += diry * w;\n"
+               "  leny = clamp(abs(diry) * leny, 0.0, 1.0); leny *= leny;\n"
+               "  len += leny * w;\n"
+               "}\n"
+               "void main() {\n"
+               "  vec2 pp = floor(gl_FragCoord.xy) * pc.c0.xy + pc.c0.zw;\n"
+               "  vec2 fp = floor(pp);\n"
+               "  pp -= fp;\n"
+               "  vec2 p0 = fp * pc.c1.xy + pc.c1.zw;\n"
+               "  vec2 p1 = p0 + pc.c2.xy, p2 = p0 + pc.c2.zw, p3 = p0 + pc.c3.xy;\n"
+               "  vec4 bczzR = textureGather(t, p0, 0), bczzG = textureGather(t, p0, 1), bczzB = textureGather(t, p0, 2);\n"
+               "  vec4 ijfeR = textureGather(t, p1, 0), ijfeG = textureGather(t, p1, 1), ijfeB = textureGather(t, p1, 2);\n"
+               "  vec4 klhgR = textureGather(t, p2, 0), klhgG = textureGather(t, p2, 1), klhgB = textureGather(t, p2, 2);\n"
+               "  vec4 zzonR = textureGather(t, p3, 0), zzonG = textureGather(t, p3, 1), zzonB = textureGather(t, p3, 2);\n"
+               "  vec4 bczzL = bczzB * 0.5 + (bczzR * 0.5 + bczzG);\n"
+               "  vec4 ijfeL = ijfeB * 0.5 + (ijfeR * 0.5 + ijfeG);\n"
+               "  vec4 klhgL = klhgB * 0.5 + (klhgR * 0.5 + klhgG);\n"
+               "  vec4 zzonL = zzonB * 0.5 + (zzonR * 0.5 + zzonG);\n"
+               "  float bL = bczzL.x, cL = bczzL.y, iL = ijfeL.x, jL = ijfeL.y, fL = ijfeL.z, eL = ijfeL.w;\n"
+               "  float kL = klhgL.x, lL = klhgL.y, hL = klhgL.z, gL = klhgL.w, oL = zzonL.z, nL = zzonL.w;\n"
+               "  vec2 dir = vec2(0.0);\n"
+               "  float len = 0.0;\n"
+               "  set(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);\n"
+               "  set(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);\n"
+               "  set(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);\n"
+               "  set(dir, len, pp.x * pp.y, gL, jL, kL, lL, oL);\n"
+               "  vec2 dir2 = dir * dir;\n"
+               "  float dirr = dir2.x + dir2.y;\n"
+               "  bool zro = dirr < 1.0 / 32768.0;\n"
+               "  dirr = rsq_lo(dirr);\n"
+               "  dirr = zro ? 1.0 : dirr;\n"
+               "  dir.x = zro ? 1.0 : dir.x;\n"
+               "  dir *= vec2(dirr);\n"
+               "  len = len * 0.5;\n"
+               "  len *= len;\n"
+               "  float stretch = (dir.x * dir.x + dir.y * dir.y) * rcp_lo(max(abs(dir.x), abs(dir.y)));\n"
+               "  vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+               "  float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;\n"
+               "  float clp = rcp_lo(lob);\n"
+               "  vec3 min4 = min(min(min(vec3(ijfeR.z, ijfeG.z, ijfeB.z), vec3(klhgR.w, klhgG.w, klhgB.w)),\n"
+               "                      vec3(ijfeR.y, ijfeG.y, ijfeB.y)), vec3(klhgR.x, klhgG.x, klhgB.x));\n"
+               "  vec3 max4 = max(max(max(vec3(ijfeR.z, ijfeG.z, ijfeB.z), vec3(klhgR.w, klhgG.w, klhgB.w)),\n"
+               "                      vec3(ijfeR.y, ijfeG.y, ijfeB.y)), vec3(klhgR.x, klhgG.x, klhgB.x));\n"
+               "  vec3 ac = vec3(0.0);\n"
+               "  float aw = 0.0;\n"
+               "  tap(ac, aw, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, vec3(bczzR.x, bczzG.x, bczzB.x));\n"
+               "  tap(ac, aw, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, vec3(bczzR.y, bczzG.y, bczzB.y));\n"
+               "  tap(ac, aw, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, vec3(ijfeR.x, ijfeG.x, ijfeB.x));\n"
+               "  tap(ac, aw, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, vec3(ijfeR.y, ijfeG.y, ijfeB.y));\n"
+               "  tap(ac, aw, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, vec3(ijfeR.z, ijfeG.z, ijfeB.z));\n"
+               "  tap(ac, aw, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, vec3(ijfeR.w, ijfeG.w, ijfeB.w));\n"
+               "  tap(ac, aw, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, vec3(klhgR.x, klhgG.x, klhgB.x));\n"
+               "  tap(ac, aw, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, vec3(klhgR.y, klhgG.y, klhgB.y));\n"
+               "  tap(ac, aw, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, vec3(klhgR.z, klhgG.z, klhgB.z));\n"
+               "  tap(ac, aw, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, vec3(klhgR.w, klhgG.w, klhgB.w));\n"
+               "  tap(ac, aw, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, vec3(zzonR.z, zzonG.z, zzonB.z));\n"
+               "  tap(ac, aw, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, vec3(zzonR.w, zzonG.w, zzonB.w));\n"
+               "  vec3 pix = min(max4, max(min4, ac * (1.0 / aw)));\n"
+               "  float a = texture(t, (floor(gl_FragCoord.xy) * pc.c0.xy + pc.c0.zw + 0.5) * pc.c1.xy).a;\n"
+               "  o = vec4(pix, a);\n"
+               "}\n";
+    }
+    if (!strcmp(name, "fsr1_rcas.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(push_constant) uniform P { vec4 c; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "#define FSR_RCAS_LIMIT (0.25 - (1.0 / 16.0))\n"
+               "float rcp_med(float a) { float b = uintBitsToFloat(0x7ef19fffu - floatBitsToUint(a)); return b * (-b * a + 2.0); }\n"
+               "void main() {\n"
+               "  ivec2 sp = ivec2(gl_FragCoord.xy), hi = textureSize(t, 0) - 1;\n"
+               "  vec3 b = texelFetch(t, clamp(sp + ivec2(0, -1), ivec2(0), hi), 0).rgb;\n"
+               "  vec3 d = texelFetch(t, clamp(sp + ivec2(-1, 0), ivec2(0), hi), 0).rgb;\n"
+               "  vec4 ee = texelFetch(t, sp, 0);\n"
+               "  vec3 e = ee.rgb;\n"
+               "  vec3 f = texelFetch(t, clamp(sp + ivec2(1, 0), ivec2(0), hi), 0).rgb;\n"
+               "  vec3 h = texelFetch(t, clamp(sp + ivec2(0, 1), ivec2(0), hi), 0).rgb;\n"
+               "  vec3 mn4 = min(min(min(b, d), f), h);\n"
+               "  vec3 mx4 = max(max(max(b, d), f), h);\n"
+               "  vec3 hitmin = min(mn4, e) / max(4.0 * mx4, vec3(1e-6));\n"
+               "  vec3 hitmax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1e-6));\n"
+               "  vec3 lobe3 = max(-hitmin, hitmax);\n"
+               "  float lobe = max(-FSR_RCAS_LIMIT, min(max(max(lobe3.r, lobe3.g), lobe3.b), 0.0)) * pc.c.x;\n"
+               "  float rcpl = rcp_med(4.0 * lobe + 1.0);\n"
+               "  o = vec4((lobe * b + lobe * d + lobe * h + lobe * f + e) * rcpl, ee.a);\n"
+               "}\n";
+    }
+    // SGSR 1 (v11, [Display] UpscaleFilter SGSR1: exec.c vk_fsr1_scale's one pass): Snapdragon Game Super Resolution 1,
+    // github.com/SnapdragonGameStudios/snapdragon-gsr sgsr/v1/include/glsl/sgsr1_shader_mobile.frag (BSD-3-Clause, Qualcomm
+    // Innovation Center: THIRD_PARTY_NOTICES, licenses/SGSR1.txt), its RGBA mode (the green as the luma), edge threshold
+    // 8/255, the 23/255 clamp, for Vulkan (its UseUniformBlock: here push constants). The 3D picture scaled up to the target
+    // in one full-screen draw, its edges sharpened. pc.view: 1 / the picture's size, its size; pc.o: 1 / the target's size,
+    // z its edge sharpness (1 + the sharpness row, 1..2)
+    if (!strcmp(name, "sgsr1.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(push_constant) uniform P { vec4 view; vec4 o; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "float fastLanczos2(float x) { float wA = x - 4.0; float wB = x * wA - wA; wA *= wA; return wB * wA; }\n"
+               "vec2 weightY(float dx, float dy, float c, float std) {\n"
+               "  float x = ((dx * dx) + (dy * dy)) * 0.55 + clamp(abs(c) * std, 0.0, 1.0);\n"
+               "  float w = fastLanczos2(x);\n"
+               "  return vec2(w, w * c);\n"
+               "}\n"
+               "void main() {\n"
+               "  vec2 uv = gl_FragCoord.xy * pc.o.xy;\n"
+               "  vec4 color = vec4(textureLod(t, uv, 0.0).rgb, 0.0);\n"
+               "  vec2 imgCoord = uv * pc.view.zw + vec2(-0.5, 0.5);\n"
+               "  vec2 imgCoordPixel = floor(imgCoord);\n"
+               "  vec2 coord = imgCoordPixel * pc.view.xy;\n"
+               "  vec2 pl = imgCoord - imgCoordPixel;\n"
+               "  vec4 left = textureGather(t, coord, 1);\n"
+               "  float edgeVote = abs(left.z - left.y) + abs(color.g - left.y) + abs(color.g - left.z);\n"
+               "  if (edgeVote > 8.0 / 255.0) {\n"
+               "    coord.x += pc.view.x;\n"
+               "    vec4 right = textureGather(t, coord + vec2(pc.view.x, 0.0), 1);\n"
+               "    vec4 upDown;\n"
+               "    upDown.xy = textureGather(t, coord + vec2(0.0, -pc.view.y), 1).wz;\n"
+               "    upDown.zw = textureGather(t, coord + vec2(0.0, pc.view.y), 1).yx;\n"
+               "    float mean = (left.y + left.z + right.x + right.w) * 0.25;\n"
+               "    left = left - vec4(mean);\n"
+               "    right = right - vec4(mean);\n"
+               "    upDown = upDown - vec4(mean);\n"
+               "    color.w = color.g - mean;\n"
+               "    float sum = (((((abs(left.x) + abs(left.y)) + abs(left.z)) + abs(left.w)) + (((abs(right.x) + abs(right.y)) + abs(right.z)) + abs(right.w))) + (((abs(upDown.x) + abs(upDown.y)) + abs(upDown.z)) + abs(upDown.w)));\n"
+               "    float std = 2.181818 / sum;\n"
+               "    vec2 aWY = weightY(pl.x, pl.y + 1.0, upDown.x, std);\n"
+               "    aWY += weightY(pl.x - 1.0, pl.y + 1.0, upDown.y, std);\n"
+               "    aWY += weightY(pl.x - 1.0, pl.y - 2.0, upDown.z, std);\n"
+               "    aWY += weightY(pl.x, pl.y - 2.0, upDown.w, std);\n"
+               "    aWY += weightY(pl.x + 1.0, pl.y - 1.0, left.x, std);\n"
+               "    aWY += weightY(pl.x, pl.y - 1.0, left.y, std);\n"
+               "    aWY += weightY(pl.x, pl.y, left.z, std);\n"
+               "    aWY += weightY(pl.x + 1.0, pl.y, left.w, std);\n"
+               "    aWY += weightY(pl.x - 1.0, pl.y - 1.0, right.x, std);\n"
+               "    aWY += weightY(pl.x - 2.0, pl.y - 1.0, right.y, std);\n"
+               "    aWY += weightY(pl.x - 2.0, pl.y, right.z, std);\n"
+               "    aWY += weightY(pl.x - 1.0, pl.y, right.w, std);\n"
+               "    float finalY = aWY.y / aWY.x;\n"
+               "    float maxY = max(max(left.y, left.z), max(right.x, right.w));\n"
+               "    float minY = min(min(left.y, left.z), min(right.x, right.w));\n"
+               "    finalY = clamp(pc.o.z * finalY, minY, maxY);\n"
+               "    float deltaY = clamp(finalY - color.w, -23.0 / 255.0, 23.0 / 255.0);\n"
+               "    color.rgb = clamp(color.rgb + deltaY, 0.0, 1.0);\n"
+               "  }\n"
+               "  o = vec4(color.rgb, 1.0);\n"
+               "}\n";
     }
     if (!strcmp(name, "clear.frag.none")) {
         *stage = STAGE_FRAGMENT;

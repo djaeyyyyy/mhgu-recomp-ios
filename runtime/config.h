@@ -53,7 +53,9 @@ enum {
 enum { TB_ATTACKS, TB_DODGE, TB_GUARD, TB_SHEATHE, TB_PLUS, TB_MINUS, TB_DPAD, TB_L, TB_ZL, TB_ZR, TB_L3, TB_R3, TB_STICK,
        TB_RANGED, TB_FIRE, TB_SECOND, TB_AIM, TB_RSPECIAL, TB_AMMO, TB_ITEM_ARROWS, TB_MENU_ZL, TB_MENU_ZR, TB_MENU_PAD,
        TB_STICK_RUN, TB_GUARD_SLIDE, TB_LOCKON, TB_FLOAT_STICK, TB_MENU_LR, TB_DPAD_MENUS, TB_ARTS_PAD, TB_HOLD_HIDE,
-       TB_SLIDE_BOTH, TB_CAM_RIGHT, TB_MAP_BUTTON, TB_WEAPON_TREE, TB_COUNT };
+       TB_SLIDE_BOTH, TB_CAM_RIGHT, TB_MAP_BUTTON, TB_WEAPON_TREE, TB_ART_BUTTONS, TB_RUN_BUTTON, TB_COUNT };
+// (1.1, A15) AutoRunButton: the sprint lock's circle shown as a button of its own (runtime/touch.cpp), off by default
+// (1.1, A13) ShowArtButtons: the Hunter Arts' own buttons (runtime/touch.cpp C_ART1..3), off by default
 // (1.0.2) ShowMapButton: the port's button that shows and hides the minimap (runtime/touch.cpp C_MAPTOG), on by default
 // (the item bar's arrows on by default, as in the MH4U port; the Lock-on button too; the floating stick off; the menu
 // pad's L and R and the Hunter Arts' taps with a controller as up to 0.1.9.3, the D-pad in menus off: the menu pad takes
@@ -152,7 +154,8 @@ typedef struct {
     // (every field's default is in config.c's CONFIG_DEFAULT_VALUES, by position: a new field needs one there)
     int shadows;              // [Performance] Shadows: 0 none drawn (nvn/vulkan/exec.c shadow_skipped)
     int adreno_fix;           // [Performance] AdrenoFix: 0 Auto, 1 Off (nvn/vulkan/device.c msaa_floor)
-    int bloom;                // [Performance] Bloom: 0 the bloom and depth of field chain is left out (nvn/vulkan/exec.c lowend_skipped)
+    int bloom;                // [Performance] Bloom: 0 the glow round the lights left out (nvn/vulkan/exec.c lowend_skipped; with
+                              // DepthOfField off too, the whole chain both share)
     int reverb;               // [Audio] Reverb: 0 the game's reverb effects let the sound through dry (services/audio.c)
     int touch_show[TB_COUNT]; // [Touch] Show*: which of the game's buttons are on the screen in a hunt (runtime/touch.cpp)
     int thanks_shown;         // [Application] ThanksShown: the thank-you shown once, after the credits of the first start,
@@ -207,6 +210,9 @@ typedef struct {
                               // moment, 0 (off, as before) to 100 (runtime/touch.cpp cam_smooth)
     int camera_shake;         // [Controls] CameraShake (1.0.1, #244): the hunt camera shakes while the game rumbles, 0 (off)
                               // to 100 (runtime/hle/mousecam.c shake)
+    int stick_deadzone;       // [Controls] Deadzone (1.1): a controller's sticks' dead zone, 0..30 %, round, scaled from it
+                              // (host_input.c); 10 by default, by its name in CONFIG_DEFAULT_VALUES: a file of 1.0.2.7 or
+                              // before has no Deadzone, and 0 would give a drifting stick the game's walk at once
     // The colour filter and the HDR output (runtime/colour_filter.h; the menu's Graphics & Audio > Colour). Each one's
     // default is 0 (neutral, off), so none needs a value in CONFIG_DEFAULT_VALUES either
     int colour_hue;           // [Colour] Hue: degrees, -180..180
@@ -268,7 +274,30 @@ typedef struct {
     int end_wait;             // [Comforts] EndWait: END_WAIT_* (runtime/hle/questend.c), the buttons held together to end
                               // the wait after a quest; online once every player with the port has
     float end_wait_hold;      // [Comforts] EndWaitHold: seconds they are held (END_WAIT_HOLD_MIN..MAX)
+    int lowend_hud;           // [Performance] LowEndHUD (fix1208, a phone's Low-end mode below 100 %): LOWEND_HUD_* (config.c
+                              // lowend_hud), the size the HUD is drawn at over the smaller 3D picture. 0 (Screen, the default,
+                              // nothing in CONFIG_DEFAULT_VALUES): as before; a start-up setting
+    // (fix1208) after the fields CONFIG_DEFAULT_VALUES names in order: 0 by default, nothing there
+    int stats_size;           // [Performance] StatsSize: the FPS counter's size, 0 Medium (the default), 1 Small, 2 Large
+    int near_leaves;          // [Performance] NearLeaves (fix1208): 1 the see-through plants right at the camera fade away and
+                              // are not drawn there (nvn/vulkan/exec.c near_fs); 0 (the default) drawn as always
+    // (v11) after them too: 0 by default
+    int vignette;             // [Colour] Vignette (v11, B6): 0..100, the picture's corners and edges darker (vignette.h, in
+                              // exec.c vk_present_draw's colour pass); 0 (the default) off, not in the colour presets
+    int dof;                  // [Performance] DepthOfField (v11, B4: Bloom and it apart, as the MH4U, MH3U and MHXX ports): 0 the
+                              // blur of what is far away left out (nvn/vulkan/exec.c lowend_skipped); 1 (the default, by its
+                              // name in CONFIG_DEFAULT_VALUES) drawn. A file without it takes Bloom's (config.c g_dof_set)
+    int weapon_tree_reveal;   // [Hunting Aids] WeaponTreeReveal (v11, D4): the weapon tree's whole line named instead of the next
+                              // step as "?" (weapon_tree_view.h Build's reveal, weapon_tree_ui.cpp); 0 (the default) off
+    int mods_warning;         // (1.1) [Multiplayer] ModsWarning: before the game first reaches a hub server in a session, a
+                              // card names the mods and cheats on and can turn the cheats off (settings_panel.cpp); never
+                              // a block. On by default: CONFIG_DEFAULT_VALUES names it (.mods_warning), after the others
 } Config;
+// [Performance] LowEndHUD: Screen, the HUD at the screen's size up to 720 lines or twice the 3D picture's (as before); 720,
+// at most 720 lines; With3D, in the 3D picture itself, as without Low-end mode (no picture at the HUD's size, nothing to
+// scale up under it). An Adreno 613 (Redmi Note 12R, 2460x1080, the 3D at 1476x648) waited 18-23 ms a frame for its GPU
+// with the HUD at 2460x1080 and 0.6-12 with Toaster's at 1230x540: slower than without Low-end mode
+enum { LOWEND_HUD_SCREEN, LOWEND_HUD_720, LOWEND_HUD_3D };
 enum { END_WAIT_ZL_ZR, END_WAIT_L_R, END_WAIT_OFF };
 #define END_WAIT_HOLD_MIN 0.5f
 #define END_WAIT_HOLD_MAX 5.0f
@@ -340,7 +369,10 @@ enum {
     UI_IPAD_4_3, UI_IPAD_MINI, UI_IPAD_AIR, UI_IPAD_PRO_11, UI_IPAD_PRO_11_M4
 };  // Centered HUD widths or landscape device aspect presets
 enum { FSR_UP_3, FSR_UP_4, FSR_UP_XESS };  // [Upscaler] Upscaler (a start-up setting: the device is made for it)
-enum { UPSCALE_SMOOTH, UPSCALE_SHARP, UPSCALE_FSR1 };  // [Display] UpscaleFilter (Config.upscale_sharp)
+enum { UPSCALE_SMOOTH, UPSCALE_SHARP, UPSCALE_FSR1, UPSCALE_SGSR1 };  // [Display] UpscaleFilter (Config.upscale_sharp)
+// (v11) FSR 1 and SGSR 1 (Snapdragon Game Super Resolution 1, one pass: exec.c vk_fsr1_scale) rebuild the edges as they
+// scale up, in the same place and the same way (the HUD's picture at the screen's size over a phone's 3D picture)
+#define UPSCALE_REBUILDS(f) ((f) == UPSCALE_FSR1 || (f) == UPSCALE_SGSR1)
 enum { FSR_NATIVE, FSR_QUALITY, FSR_BALANCED, FSR_PERFORMANCE, FSR_ULTRA_PERFORMANCE };  // output / render: 1, 1.5, 1.7, 2, 3
 
 extern Config g_config;
@@ -368,6 +400,12 @@ int config_lowend_scale(const Config *c, int mode);
 
 void config_load(void);  // before the window and the guest start
 void config_path(char *buf, size_t size);  // the settings file (MHGU_CONFIG, else mhgurecomp.ini)
+// (v11, B8: the suggestion "Extended heat limits") the heat limit, in heat_limit.txt beside the settings file ("high";
+// anything else or none: normal), a file of its own because the app's Java side writes it too (the builder's screen) and
+// reads it (BuilderService's heat rule, HeatLimit.java). High, a device with a fan: the game keeps the frames before the
+// heat (platform.h perf_set_high_heat) and the phone build allows more heat. Off as the app comes
+int config_heat_high(void);
+int config_heat_high_store(int high);  // 0 when it can't be written
 
 // The settings of the file, one row each (config.c g_settings): what reads, writes and checks them, and what the
 // settings menu (settings_panel.cpp) marks as needing a restart. Quest<number> entries ([Monster HP]) are apart: hp.quest.
@@ -439,20 +477,26 @@ int config_live_touch_combo_pad(int index);    // PADB_*
 float config_live_touch_camera(void);
 int config_live_touch_cam_smooth(void);  // [Touch] CameraSmoothing (0..100)
 int config_live_camera_shake(void);      // [Controls] CameraShake (0..100)
+int config_live_stick_deadzone(void);    // [Controls] Deadzone (0..30 %)
 float config_live_touch_opacity(void);
 int config_live_touch_vibration(void);  // [Touch] Vibration
 int config_live_phone_rumble(void);     // [Controls] PhoneRumble
 int config_live_show_stats(void);       // [Performance] ShowStats
+int config_live_stats_size(void);       // [Performance] StatsSize (0 Medium, 1 Small, 2 Large)
 int config_live_generation(void);      // counts the live settings' publishes (runtime/touch.cpp: a frame's key)
 int config_live_pause_background(void); // [Application] PauseInBackground
 int config_live_pause_menu(void);       // [Application] PauseInMenu
 int config_live_shadows(void);          // [Performance] Shadows
 int config_live_bloom(void);            // [Performance] Bloom
+int config_live_dof(void);              // [Performance] DepthOfField (v11)
 int config_live_frame_gen(void);        // [Graphics] FrameGen (nvn/vulkan/framegen.c)
 int config_live_upscale_sharp(void);    // [Display] UpscaleFilter: UPSCALE_* (nvn/vulkan/fsr.c, exec.c)
 float config_live_fsr1_sharpness(void); // [Display] FSR1Sharpness (nvn/vulkan/fsr.c)
 void config_upscale_test(int sharp);    // (tests: MHGU_CONTROL "upscale 0|1") as if saved, until the next save
 int config_live_grass(void);            // [Performance] Grass
+int config_live_near_leaves(void);      // [Performance] NearLeaves (nvn/vulkan/exec.c)
+int config_live_vignette(void);         // [Colour] Vignette (v11), the settings' draft while the menu previews the colour
+int config_live_weapon_tree_reveal(void);  // [Hunting Aids] WeaponTreeReveal (v11: weapon_tree_ui.cpp)
 int config_live_effects(void);          // [Performance] Effects
 int config_live_reverb(void);           // [Audio] Reverb
 int config_live_send_all_rewards(void); // [Quest Rewards] SendAllRewards (runtime/hle/rewards.c)
@@ -463,6 +507,7 @@ float config_live_end_wait_hold(void);  // [Comforts] EndWaitHold, seconds (runt
 int config_live_ps1_filter(void);       // [Graphics] PS1Filter (nvn/vulkan/exec.c, ps1.c, fsr.c)
 int config_live_text_outline(void);     // [Graphics] TextOutline (nvn/vulkan/exec.c)
 void config_ps1_test(int on);           // (tests: MHGU_CONTROL "ps1 0|1") as if saved, until the next save
+void config_near_leaves_test(int on);   // (tests: MHGU_CONTROL "nearleaves 0|1") as if saved, until the next save
 void config_text_outline_test(int on);  // (tests: MHGU_CONTROL "textoutline 0|1") as if saved, until the next save
 // [Display] HUDSize as runtime/hud_parts.h reads it (hud_shrink: 100 minus the size): the saved one, or while the settings
 // menu is open the row's (config_hud_preview, from the draft every frame the menu is open; NULL as it closes). True when

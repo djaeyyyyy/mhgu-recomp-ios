@@ -358,7 +358,7 @@ bool load(const WtSmithy &s) {
     for (int i = 0; i < n; i++)  // (the level of its parent that upgrades into it)
         for (const auto &k : g_tables.bases[i].kids)
             if (k.second < n && !cls.weapons[k.second].from_level) cls.weapons[k.second].from_level = k.first;
-    weapon_tree::View view = weapon_tree::Build(cls, s.base, owned, worn);
+    weapon_tree::View view = weapon_tree::Build(cls, s.base, owned, worn, config_live_weapon_tree_reveal() != 0);  // (v11, D4)
     if (view.nodes.empty()) return false;
     const bool same = g_shown && s.serial == g_serial;
     const int focus = g_state.focus;
@@ -442,12 +442,16 @@ uint64_t weapon_tree_buttons(uint64_t b, int lx, int ly) {
         g_held_back |= b;
         return 0;
     }
-    if ((down & R3) && weapon_tree_available()) {
+    // (fix1208: [Touch] ShowWeaponTree Off turns the tree off, R3's too: the click is the game's then, and a mod's that
+    // reads it in the Smithy gets it. From 1.0.2 R3 opened the tree with the button off as well, and both answered the
+    // same click: the tree took the controller while the mod's own window came up, and the touch controls seemed stuck)
+    const bool on = config_live_touch_show(TB_WEAPON_TREE) != 0;
+    if ((down & R3) && on && weapon_tree_available()) {
         weapon_tree_open(true);
         g_held_back |= b;
         return 0;
     }
-    if (weapontree_smithy().shown) b &= ~R3;  // (in the Smithy the click is the tree's)
+    if (on && weapontree_smithy().shown) b &= ~R3;  // (in the Smithy the click is the tree's)
     return b & ~g_held_back;
 }
 

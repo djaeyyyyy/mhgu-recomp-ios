@@ -345,7 +345,7 @@ static void control_poll(void) {
                 config_huntaids_test(v[0], v[1], v[2], v[3], v[4], v[5]);  // colour 0..4, 5 By hit; style 0..3)
                 continue;
             }
-            if (!strcmp(cmd, "upscale")) {  // upscale 0|1|2: [Display] UpscaleFilter Smooth / Sharp / FSR1 from the next frame, as
+            if (!strcmp(cmd, "upscale")) {  // upscale 0|1|2|3: [Display] UpscaleFilter Smooth / Sharp / FSR1 / SGSR1 from the next frame, as
                 config_upscale_test(atoi(arg));  // if saved in the menu (tests: the same scene both ways)
                 continue;
             }
@@ -360,6 +360,10 @@ static void control_poll(void) {
             }
             if (!strcmp(cmd, "ps1")) {  // ps1 0|1: [Graphics] PS1Filter from the next frame, as if saved in the menu (tests:
                 config_ps1_test(atoi(arg));  // the same scene both ways)
+                continue;
+            }
+            if (!strcmp(cmd, "nearleaves")) {  // nearleaves 0|1: [Performance] NearLeaves from the next frame, as if saved
+                config_near_leaves_test(atoi(arg));  // (tests: the same scene both ways)
                 continue;
             }
             if (!strcmp(cmd, "fgeval")) {  // fgeval <n> [frames]: n quality samples of frame generation (nvn/vulkan/framegen.c)
@@ -540,6 +544,11 @@ static void control_poll(void) {
                 textinput_type(t);
                 continue;
             }
+            if (!strcmp(cmd, "view")) {  // view <n>: the settings menu opened at a view (SETTINGS_VIEW_*: 4 the chat), as the chat button does
+                if (!overlay_menu_open()) overlay_toggle_settings();
+                settings_panel_request_view(atoi(arg));
+                continue;
+            }
             if (!strcmp(cmd, "sdlquit")) { // Same path as the window close button / Alt+F4 (runtime tests).
                 SDL_Event event = {0}; event.type = SDL_EVENT_QUIT; SDL_PushEvent(&event);
                 continue;
@@ -679,6 +688,15 @@ static void control_poll(void) {
                 continue;
             }
 #endif
+            if (!strcmp(cmd, "profilename")) {  // profilename <slot> <text>: as the settings' profile Name (tests: 1.1, A10)
+                const char *t = strstr(line, arg) + strlen(arg);
+                while (*t == ' ') t++;
+                char shown[64];
+                bool ok = touch_profile_set_name(atoi(arg), t);
+                touch_profile_name(atoi(arg), shown, sizeof shown);
+                LOG("[control] profilename %s: %s (\"%s\")\n", arg, ok ? "named" : "it couldn't be", shown);
+                continue;
+            }
             if (!strcmp(cmd, "profileuse")) {  // profileuse <slot>: as the settings' Use on that profile (tests: S2, S3)
                 LOG("[control] profileuse %s: %s\n", arg, touch_profile_use(atoi(arg)) ? "in use" : "it couldn't be");
                 continue;
@@ -855,7 +873,17 @@ static bool pad_is_real(SDL_Gamepad *p) {
     const char *name = SDL_GetGamepadName(p);
     if (!name) return true;  // (no name: SDL still maps it as a gamepad)
     for (unsigned i = 0; i < sizeof not_pads / sizeof *not_pads; i++)
-        if (SDL_strcasestr(name, not_pads[i])) return false;
+        if (SDL_strcasestr(name, not_pads[i])) {
+            // (fix1208) a "... Consumer Control" device with a controller's sticks and its four face buttons is the
+            // controller itself: a GamePadPlus V3 (1949:0402) presents itself so, and its player found no controller in the
+            // settings and the touch controls over the game. The name decides only for the rest (media keys have no sticks)
+            if (strcmp(not_pads[i], "consumer control")) return false;
+            SDL_Joystick *j = SDL_GetGamepadJoystick(p);
+            return j && SDL_GetNumJoystickAxes(j) >= 2 && SDL_GamepadHasAxis(p, SDL_GAMEPAD_AXIS_LEFTX) &&
+                   SDL_GamepadHasAxis(p, SDL_GAMEPAD_AXIS_LEFTY) && SDL_GamepadHasButton(p, SDL_GAMEPAD_BUTTON_SOUTH) &&
+                   SDL_GamepadHasButton(p, SDL_GAMEPAD_BUTTON_EAST) && SDL_GamepadHasButton(p, SDL_GAMEPAD_BUTTON_WEST) &&
+                   SDL_GamepadHasButton(p, SDL_GAMEPAD_BUTTON_NORTH);
+        }
     return true;
 }
 
@@ -1441,6 +1469,15 @@ static void mouse_update(int *rx, int *ry) {
         mouse_dx = mouse_dy = vx = vy = 0;
         return;
     }
+    // (1.1, A2) A gun's own aim (hle/weapon.c weapon_aiming): the game reads the stick's up and down there apart from its
+    // across, each past a dead zone of its own, so a drag (or the gyro, or the mouse) moved the reticle in four directions
+    // only, and a slow one up or down not at all. Up and down turn the aim's pitch itself instead, at the hunt camera's
+    // rate (GYRO_COUNT_DEG a count, as the touch aim's slide: hle/mousecam.c aim_pitch), the stick only across: the
+    // reticle goes any way the finger does
+    if (mouse_dy != 0 && weapon_aiming(weapon_hunter())) {
+        touch_aim_pitch_add(-mouse_dy * GYRO_COUNT_DEG);
+        mouse_dy = 0, vy = 0;
+    }
     if (dt > 0.0f) {
         float a = 1.0f - expf(-dt / MOUSE_SMOOTH_S);
         vx += (mouse_dx / dt - vx) * a, vy += (mouse_dy / dt - vy) * a;
@@ -1526,6 +1563,24 @@ static void input_report(void) {
         const char *nl = strchr(p, '\n');
         int n = nl ? (int)(nl - p) : (int)strlen(p);
         LOG("%.*s\n", n, p);
+        // (fix1208) a controller in its keyboard mode (GameActivity.inputReport, once a device): the player is told what to do
+        static const char kb_mode[] = "[input] keyboard mode: device ";
+        if (n > (int)sizeof kb_mode && !strncmp(p, kb_mode, sizeof kb_mode - 1)) {
+            const char *q1 = memchr(p, '"', (size_t)n), *q2 = q1 ? memchr(q1 + 1, '"', (size_t)(n - (q1 + 1 - p))) : NULL;
+            char who[96] = "";
+            if (q1 && q2) snprintf(who, sizeof who, "%.*s", (int)(q2 - q1 - 1), q1 + 1);
+            bool es = config_language() == 1;
+            char text[480];
+            snprintf(text, sizeof text,
+                     es ? "%s manda teclas de teclado: está en su modo teclado y el juego lee solo algunos de sus botones. Pásalo "
+                          "a su modo mando (Android), en muchos un botón mantenido junto con otro (mira su manual), o asigna sus "
+                          "teclas en el engranaje, Controles, Teclado y ratón, Asignación de teclas."
+                        : "%s sends a keyboard's keys: it is in its keyboard mode, and the game reads only some of its buttons. "
+                          "Switch it to its controller (Android) mode, often a button held with another (see its manual), or "
+                          "bind its keys under the gear, Controls, Keyboard and mouse, Keybinds.",
+                     who[0] ? who : es ? "Tu mando" : "Your controller");
+            overlay_notice(es ? "Mando en modo teclado" : "Controller in keyboard mode", text);
+        }
         p += n + (nl != NULL);
     }
     if (t) (*env)->ReleaseStringUTFChars(env, s, t);
@@ -1757,11 +1812,19 @@ void host_input_update(void) {
             pad_plain |= B(BTN_ZR);
             if (!(taken & TAKEN_ZR)) b |= B(BTN_ZR);
         }
-        // sticks: SDL's y is down; a small dead zone against drift
+        // sticks: SDL's y is down; a dead zone against drift ([Controls] Deadzone, 1.1: round, as the MHXX, MH4U and MH3U
+        // ports' app_native/controls.cpp; up to 1.0.2.7 a fixed 9 % per axis). The game has a round dead zone of its own,
+        // about 39 % (MOUSE_DEADZONE: a 36 % tilt walked nobody on the PC, 2026-12-11), so past this one the tilt starts
+        // there and goes on to full: the stick counts from the setting's edge, not from the game's
         int ax[4] = {SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX), -SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY),
                      SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX), -SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY)};
-        for (int i = 0; i < 4; i++)
-            if (ax[i] > -3000 && ax[i] < 3000) ax[i] = 0;
+        float dz = config_live_stick_deadzone() / 100.0f;
+        for (int i = 0; i < 4; i += 2) {
+            float x = ax[i] / 32767.0f, y = ax[i + 1] / 32767.0f, m = sqrtf(x * x + y * y);
+            float k = m <= dz || m <= 0.0f ? 0.0f
+                    : (MOUSE_DEADZONE + (1.0f - MOUSE_DEADZONE) * fminf(1.0f, (m - dz) / fmaxf(.01f, 1.0f - dz))) / m;
+            ax[i] = (int)lrintf(x * k * 32767.0f), ax[i + 1] = (int)lrintf(y * k * 32767.0f);
+        }
         lx += ax[0], ly += ax[1], rx += ax[2], ry += ax[3];
         static const char *dbg;  // (MHGU_PAD_DEBUG=1) every raw SDL controller change: finds a button that presses itself
         if (!dbg) dbg = getenv("MHGU_PAD_DEBUG") ? "1" : "";

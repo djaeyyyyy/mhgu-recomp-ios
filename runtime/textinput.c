@@ -64,8 +64,8 @@ void textinput_begin(const char *initial, int max_chars) {
     snprintf(g_text, sizeof g_text, "%s", initial ? initial : "");
     g_cursor = strlen(g_text);
     pthread_mutex_unlock(&g_lock);
-    LOG("[textinput] text entry (up to %d characters, \"%s\"): type, Enter confirms, Escape cancels\n", max_chars,
-        initial ? initial : "");
+    LOG("[textinput] text entry (up to %d characters, %d there already; the text is not logged): type, Enter confirms, "
+        "Escape cancels\n", max_chars, initial ? (int)strlen(initial) : 0);
 }
 
 void textinput_end(void) {

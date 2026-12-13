@@ -98,18 +98,74 @@ bool weapon_aim_action(uint32_t h) {
 // Aiming a bow or a bowgun, for the gyro (runtime/host_input.c gyro_update): a gun's quick aim and its scope (their own
 // camera up: weapon_aiming), its crouching fire (0010:026, 028, 029, 033); a bow's aiming mode (0010:012 a while: a shot
 // from the stance passes through it for a moment on its way back) and a shot taken from it (its draw 0010:002 and its
-// shot 001, back to 012 after). Seen on a Moto g06 and an RG406V, 2026-11-10
+// shot 001, back to 012 after). Seen on a Moto g06 and an RG406V, 2026-11-10. 1.0.2 (S4, Discord: the gyro stopped as the
+// bow charged): a draw begun in the aiming mode keeps it as long as it lasts, its charge too (0010:002 for as long as
+// Fire is held: 4 s seen on the PC), not only its first 1.5 s. 1.1 (Discord 1580596432895741992): the bow's draw walked
+// (0010:005, the gyro went off there) and stopped again is still that draw; a bowgun's shot from its aim (0010:112 seen,
+// off at each shot) keeps it, and its aim's own actions count whatever camera is up (back from a shot, 0001:048 with the
+// hunt camera's handler running: off, and on again only after a walk or another shot). The bow's draw, every action of
+// it seen on an RG406V with Fire held (2026-12-11, the gyro went off on the walk): 002 the draw standing, 013 walked (the
+// charge goes on while walking, 005 and 001 by turns as it walks on), 003 as the walk stops with Fire still held, then
+// 0010:000 for half a second and 005 again; 001 the shot. A dodge is 0001:006 or 056, never one of these
 bool weapon_gyro_aiming(uint32_t h, uint64_t now_ns) {
-    static uint64_t in_012, aim_ns;  // (0010:012 since then; the aiming mode last seen)
+    static uint64_t in_012, aim_ns, gun_ns;  // (0010:012 since then; the aiming mode last seen; a bowgun's aim last seen)
+    static uint64_t stop_ns;         // (0010:003, a walked draw stopping, last seen: its 0010:000 after it is still the draw)
+    static bool drawing;             // (a draw or its shot begun from the aiming mode, going on)
+    static bool shot_aim;            // (a bowgun's shot from its aim: the aim going on after it, its own camera still up)
     int ranged = weapon_ranged(h);
-    if (!ranged || !(LD8(h + PL_FLAGS) & 1)) return false;
+    if (!ranged || !(LD8(h + PL_FLAGS) & 1)) return drawing = shot_aim = false;
     uint32_t st = LD16(h + PL_ACT_ST), no = LD16(h + PL_ACT_NO);
-    if (ranged == WEAPON_BOWGUN) return weapon_aiming(h) || (st == 0x10 && (no == 26 || no == 28 || no == 29 || no == 33));
+    if (ranged == WEAPON_BOWGUN) {
+        // (1.1) the aim's actions with the hunt camera up (0001:045-048) count only within 1.5 s of a real aim or shot:
+        // 046 stays the hunter's action after an aim let go without a shot, for minutes, and the gyro turned the hunt
+        // camera all that while (an RG406V lying still: from level to straight down in 20 s, 2026-12-11). Only an aim
+        // with its own camera up (weapon_aiming: 1.0.2.7's), crouching fire or a shot renews that time; the empty
+        // magazine's click (0010:004) and a reload (001) never do. A shot from the aim (R held, on the RG406V: 0010:005,
+        // 124) goes back to 0001:000 with the gun's own camera still up while the aim goes on: that is the aim too,
+        // until the hunt camera is back (R let go: the same 0001:000 with the hunt camera) or another action comes
+        bool own = weapon_aiming(h) || (st == 0x10 && (no == 26 || no == 28 || no == 29 || no == 33));
+        bool fired = st == 0x10 && (no == 5 || no == 112 || no == 124);
+        bool after = st == 1 && no == 0 && !mousecam_hunt_camera();
+        if (fired) shot_aim = true;
+        else if (!own && !after) shot_aim = false;
+        bool aim = own || fired || (after && shot_aim);
+        if (aim) gun_ns = now_ns;
+        bool recent = gun_ns && now_ns - gun_ns < 1500000000ull;
+        return aim || (recent && (weapon_aim_action(h) || st == 0x10));  // (a shot from the aim: its move)
+    }
     bool mode = st == 0x10 && no == 12;
+    bool shot = st == 0x10 && (no == 1 || no == 2 || no == 3 || no == 5 || no == 13);
+    if (st == 0x10 && no == 3) stop_ns = now_ns;
+    if (st == 0x10 && no == 0 && stop_ns && now_ns - stop_ns < 1000000000ull) shot = true;  // (the stop's pause, Fire held)
     if (!mode) in_012 = 0;
     else if (!in_012) in_012 = now_ns;
     if (mode && now_ns - in_012 >= 150000000ull) aim_ns = now_ns;
-    return (mode && now_ns - in_012 >= 150000000ull) || (st == 0x10 && (no == 1 || no == 2 || no == 12) && now_ns - aim_ns < 1500000000ull);
+    if (!shot) drawing = false;
+    else drawing = true;  // (1.1, A5: any draw, from the aiming mode or not, walked or standing: kept while it goes on)
+    return (mode && now_ns - in_012 >= 150000000ull) || drawing || (mode && now_ns - aim_ns < 1500000000ull);
+}
+
+// (1.1) The weapon class of a hunter, the game's weapon number (0 the great sword, 1 sword and shield, 2 hammer, 3 lance,
+// 4 heavy bowgun, 6 light bowgun, 7 long sword, 8 switch axe, 9 gunlance, 10 bow, 11 dual blades, 12 hunting horn, 13
+// insect glaive, 14 charge blade, 15 a Prowler; no 5), -1 not known: its vtable's place among the sixteen that have
+// FN_DRAWN in slot 94 (the base class first, then uPlayerQuest00 .. 15 in that order), found once in main's data and
+// checked against the four this file knows (the touch buttons' pictures for a weapon: runtime/touch.cpp)
+int weapon_class(uint32_t h) {
+    static uint32_t vts[16];
+    static int n = -1;
+    if (n < 0) {
+        n = 0;
+        for (uint32_t a = 0x19491bcu; a <= VT_PROWLER && n < 16; a += 4)
+            if (LD32(a + 4 * VT_DRAWN) == FN_DRAWN) vts[n++] = a;
+        if (n != 16 || vts[5] != VT_HEAVY || vts[6] != VT_LIGHT || vts[10] != VT_BOW || vts[15] != VT_PROWLER) {
+            LOG("[weapon] the weapon classes' vtables not as known (%d found): no weapon class\n", n);
+            n = 0;
+        }
+    }
+    uint32_t vt = h ? LD32(h) : 0;
+    for (int i = 1; i < n; i++)
+        if (vts[i] == vt) return i <= 5 ? i - 1 : i;
+    return -1;
 }
 
 // the local player is a Prowler (a Palico played): its item bar holds Support Moves, chosen with L + Y / A
@@ -120,6 +176,15 @@ unsigned weapon_action(uint32_t h) { return h ? (unsigned)LD16(h + PL_ACT_ST) <<
 
 // the hunter is in a move of the weapon's own (a shot, a reload), not a roll or a stagger
 bool weapon_moving(uint32_t h) { return h && (LD16(h + PL_ACT_ST) & 0x7fff) == 0x10; }
+
+// (1.1) The hunter sheathes: 0001:276, and in Valor style's Valor State its stance after it, 0001:278 (the Valor
+// Sheathe), before standing sheathed (0001:000). R pressed meanwhile is the Long Sword's Reverse Rising Slash, 0010:102
+// (PC, quest 30260 with the Valor gauge filled: Y then R at once, the slash; R once standing sheathed, the dash)
+bool weapon_sheathing(uint32_t h) {
+    if (!h || (LD16(h + PL_ACT_ST) & 0x7fff) != 0x01) return false;
+    const uint32_t no = LD16(h + PL_ACT_NO);
+    return no == 276 || no == 278;
+}
 
 // A bow or a bowgun out in a normal stance, standing or walking: in no move of the weapon's own (a shot, a reload,
 // crouching fire, a style's move), not aiming, and the hunt camera's handler still running (a gun aimed, a bow drawn,

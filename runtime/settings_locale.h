@@ -565,6 +565,9 @@ static inline const char *settings_text(int language, const char *english) {
          "Tus propios DLC del juego: la carpeta de cada uno tiene un DLC.dlcp. También puedes ponerlos tú en la carpeta dlc, dentro de la carpeta del juego. Después, en el menú principal del juego: Descarga. Experimental."},
         {"Shadows", "Sombras"},
         {"Grass", "Pasto"},
+        {"Fade leaves at the camera", "Desvanecer hojas junto a la cámara"},
+        {"The see-through plants right at the camera (leaves, ferns, grass). On: they fade away there and are not drawn, so a bush between the camera and the hunter no longer slows the game down on a weak GPU",
+         "Las plantas con transparencias justo delante de la cámara (hojas, helechos, pasto). Sí: se desvanecen ahí y no se dibujan, así un arbusto entre la cámara y el cazador ya no hace ir lento el juego en una GPU débil"},
         {"Bloom and depth of field", "Bloom y desenfoque de profundidad"},
         {"Frame generation", "Generación de cuadros"},
         {"Reverb", "Reverberación"},
@@ -1300,8 +1303,8 @@ static inline const char *settings_text(int language, const char *english) {
         {"Weapon tree button", "Botón del árbol de armas"},  // (1.0.2: runtime/weapon_tree.h)
         {"Weapon tree", "Árbol de armas"},  // (its name in the layout editor)
         {"Chat button", "Botón del chat"},  // (1.0.2: the chat's button, in the layout editor)
-        {"The weapon tree's button, in the Smithy while it shows a weapon: a tap opens that weapon's tree (what you have, the weapons before it, the next ones as ?). The right stick's click opens it too. It is the port's own, not one of the game's buttons",
-         "El botón del árbol de armas, en la herrería mientras muestra un arma: un toque abre el árbol de esa arma (las que tienes, las anteriores, las siguientes como ?). El clic de la palanca derecha también lo abre. Es propio del port, no uno de los botones del juego"},
+        {"The weapon tree's button, in the Smithy while it shows a weapon: a tap opens that weapon's tree (what you have, the weapons before it, the next ones as ?). The right stick's click opens it too; Off, the click is the game's (and a mod's). It is the port's own, not one of the game's buttons",
+         "El botón del árbol de armas, en la herrería mientras muestra un arma: un toque abre el árbol de esa arma (las que tienes, las anteriores, las siguientes como ?). El clic de la palanca derecha también lo abre; apagado, el clic queda para el juego (y sus mods). Es propio del port, no uno de los botones del juego"},
         {"On: hold your finger still for a moment where no control is and the touch controls hide, to watch a cutscene or the scenery; another long press anywhere shows them again. A drag still turns the camera.",
          "Activado: mantén el dedo quieto un momento donde no hay ningún control y los controles táctiles se ocultan, para mirar una escena o el paisaje; otra pulsación larga en cualquier lugar los vuelve a mostrar. Arrastrar sigue girando la cámara."},
         {"Long-press an empty spot to show the controls", "Mantén presionado un lugar vacío para mostrar los controles"},
@@ -1431,6 +1434,29 @@ static inline const char *settings_text(int language, const char *english) {
         {"The game closes and opens its builder, which makes mhgugame.dll again from your own files; Play starts the game when it ends. What isn't saved in the game is lost: save first.",
          "El juego se cierra y abre su creador, que vuelve a crear mhgugame.dll a partir de tus propios archivos; Jugar inicia el juego al terminar. Lo que no esté guardado en el juego se pierde: guarda antes."},
         {"Close and build", "Cerrar y crear"},
+        // (1.1: the controls' group: the sticks' dead zone, the profiles' names, the Hunter Arts' buttons, the pictures by
+        // name and their letters; the MHXX, MH4U and MH3U ports' the same words)
+        {"Stick dead zone", "Zona muerta de las palancas"},
+        {"How far a stick has to move before it counts. More if your controller's sticks drift; less to feel the smallest movement.",
+         "Cuánto tiene que moverse una palanca para que cuente. Más si las palancas de tu mando se mueven solas; menos para sentir el movimiento más pequeño."},
+        {"Profile %d: %s", "Perfil %d: %s"},
+        {"Name", "Nombre"},
+        {"Profile name", "Nombre del perfil"},
+        {"Named", "Nombrado"},
+        {"No name", "Sin nombre"},
+        {"A name of your own for this profile, shown in the list (Bow, Lance, Emulator...).",
+         "Un nombre tuyo para este perfil, que se ve en la lista (Arco, Lanza, Emulador...)."},
+        {"Hunter Arts buttons", "Botones de Artes de caza"},
+        {"Auto-run button", "Botón de correr solo"},
+        {"Hunter Art 1", "Arte de caza 1"},
+        {"Hunter Art 2", "Arte de caza 2"},
+        {"Hunter Art 3", "Arte de caza 3"},
+        {"Letters: on", "Letras: sí"},
+        {"Letters: off", "Letras: no"},
+        {"Page %d of %d. Added named %s.png, a picture goes here by itself; %s-%s.png, with that weapon only.",
+         "Página %d de %d. Agregada con el nombre %s.png, una imagen va acá sola; %s-%s.png, solo con esa arma."},
+        {"Sets to share: a picture named after a button goes on it by itself when you add it, and the Add pictures screen adds a whole folder at once. The name is the button's, as the editor's Picture window says: attack.png, dodge.png, guard.png, sheathe.png, stick.png, stick_knob.png, menupad.png, ml.png, combo1.png... With a weapon in front, it shows only with that weapon in hand: gs, ls, sns, db, hammer, hh, lance, gl, sa, cb, ig, lbg, hbg, bow, prowler (bow-fire.png, gs-attack.png). Export a profile to share it with its pictures.",
+         "Juegos para compartir: una imagen con el nombre de un botón va sola a ese botón al agregarla, y la pantalla de agregar imágenes agrega una carpeta entera de una vez. El nombre es el del botón, como lo dice la ventana Imagen del editor: attack.png, dodge.png, guard.png, sheathe.png, stick.png, stick_knob.png, menupad.png, ml.png, combo1.png... Con un arma adelante, se ve solo con esa arma en la mano: gs, ls, sns, db, hammer, hh, lance, gl, sa, cb, ig, lbg, hbg, bow, prowler (bow-fire.png, gs-attack.png). Exporta un perfil para compartirlo con sus imágenes."},
     };
     for (unsigned i = 0; i < sizeof messages / sizeof *messages; ++i)
         if (!strcmp(english, messages[i].en)) return messages[i].es;

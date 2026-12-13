@@ -168,6 +168,16 @@ TexBackend *vk_tex_ms(TexBackend *b, uint32_t samples);  // b's multisampled com
 TexBackend *vk_tex_ms_readable(TexBackend *m);  // a sampled copy for its resolve
 void vk_ms_resolve(TexBackend *b);  // (exec.c) b up to date with its multisampled companion before b is read
 VkSampler vk_sampler(NvnSamplerDesc *d);
+VkSampler vk_sampler_ps1(NvnSamplerDesc *d, int level);  // (pixelated textures: PS1 filter, Brick: textures.c)
+// (the PS1 filter's 15-bit colour: exec.c) the picture b in place, 5 bits a channel with a 4x4 ordered dither
+void vk_ps1_dither(TexBackend *b);
+// ([Display] UpscaleFilter FSR1, 1.0.2: exec.c) src scaled up into dst by FSR 1's EASU, then RCAS at sharpness (0..1,
+// 0: none); false (nothing drawn) when it can't run or src isn't smaller than dst: the caller scales it as before
+bool vk_fsr1_scale(TexBackend *src, TexBackend *dst, float sharpness, bool sgsr);  // (v11: sgsr, SGSR 1's one pass)
+// The PS1 filter ([Graphics] PS1Filter) is on, with one of these parts (ps1.c; MHGU_PS1_PARTS=<mask> for tests)
+enum { PS1_TEXTURES = 1, PS1_COLOUR = 2, PS1_SCANLINES = 4, PS1_WOBBLE = 8, PS1_AFFINE = 16, PS1_ALL = 31 };
+bool vk_ps1_on(int parts);
+bool vk_ps1_part(int parts);  // (in the filter, on or off: a variant program's, which may be built while it is off)
 VkSampler vk_default_sampler(bool linear);
 void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect);
 // Destruction once every submission that may use the object has completed.
@@ -196,6 +206,7 @@ int64_t vk_bcn_bytes(void);                                      // (textures.c:
 uint64_t vk_ram_mb(void);                                        // (textures.c: the device's memory, MHGU_RAM_MB to test)
 VkFormatFeatureFlags vk_format_features(VkFormat f);             // (textures.c: optimal tiling, MHGU_VK_FMT_MASK applied)
 VkImageUsageFlags vk_usage_supported(VkFormat f, VkImageUsageFlags usage);  // (textures.c: usage the format has)
+VkImageView vk_far_depth_view(VkFormat fmt, VkImageAspectFlags aspect, int textype);  // (textures.c: Shadows Off)
 void vk_exec_mem(uint64_t *staging, int *chunks, uint64_t *vc);  // (exec.c: the staging ring's and vertex cache's bytes)
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
 // The devices that can run the game (Vulkan 1.1; one per name, in the driver's order) and which of them runs it (-1:
@@ -203,6 +214,10 @@ void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
 int vk_gpu_list(const char **names, int max, int *in_use);
 // A PowerVR (or MHGU_VK_POWERVR=1): one driver compile at a time, on one worker (device.c one_compiler_install)
 bool vk_gpu_powervr(void);
+// A Huawei Maleoon (or MHGU_VK_MALEOON=1): the same one compile at a time on one worker, nothing else of a PowerVR's
+bool vk_gpu_maleoon(void);
+// A PowerVR Rogue (or MHGU_VK_PVR_TRIM=1): the phone's trims give idle memory back a little at a time (exec.c)
+bool vk_pvr_gentle_trim(void);
 bool vk_shader_progress(int *done, int *total);  // (exec.c) the start's shader builds not done yet, and how far: the overlay's plate
 // An Arm Mali (MHGU_VK_MALI=1 / 0 for tests)
 bool vk_gpu_mali(void);
