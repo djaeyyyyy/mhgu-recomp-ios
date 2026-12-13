@@ -42,6 +42,12 @@ bool touch_editor_open(void);
 void touch_game_held(bool on);
 // the game held for the layout editor: a part of the HUD dragged since its last step, it takes another (overlay.cpp)
 bool touch_editor_step(void);
+// (1.0.2) the HUD's size changed in the settings menu (Screen and HUD > HUD size): the game it holds takes a step, as for a
+// part dragged in the editor, so the HUD shows at the new size at once
+void touch_hud_step(void);
+// (1.0.2) the chat's button where the touch controls' editor has it: its centre (fractions of the screen) and radius (a
+// fraction of its height); false before the layout is read
+bool touch_chat_place(float *fx, float *fy, float *fr);
 void touch_editor_cancel(void);
 #ifndef __ANDROID__
 // The HUD editor (a desktop's, worked with the mouse): every part of the HUD (runtime/hud_parts.h) moved, sized and
@@ -106,6 +112,31 @@ bool touch_profile_use(int n);
 bool touch_profile_store(int n);
 bool touch_profile_new(int n, int kind);
 bool touch_profile_clear(int n);
+// (1.0.2, S2) The combined buttons of the layout profile in use (k: 0 to TOUCH_COMBOS - 1): the game's buttons each presses
+// (any thread; config_combo_mask's bits), as text ("A+X", "" none), and changed at once, the layout in use and its
+// profile's file written (false: an editor open, or the profile's file not written: the save folder not reached)
+uint32_t touch_combo_live(int k);
+void touch_combo_text(int k, char *out, size_t size);
+bool touch_combo_set(int k, const char *text);
+// (1.0.2, S3) A control profile in a .zip and back (the settings' profile page: Export, Import). The .zip's name for
+// slot n (MHGU_profile_<n>_<date>.zip); slot n written into the .zip `path` (UTF-8: a desktop's folder from its dialog);
+// a .zip made so put into slot n (it is the layout in use when n is), its pictures into the images folder: IMPORT_*.
+// Android: the .zip made in the app's folder for its screen to copy out (profile_export/), and the one its screen copies
+// in (profile_import.zip) taken for slot n once it is there (touch_profile_import_poll, the settings' page each frame).
+// What the last one did, for the page (true: something new, into out)
+enum { IMPORT_OK, IMPORT_NOT_ZIP, IMPORT_NOT_PROFILE, IMPORT_ESCAPES, IMPORT_FAILED };
+void touch_profile_zip_name(int n, char *out, size_t size);
+bool touch_profile_export(int n, const char *path);
+int touch_profile_import(int n, const char *path);
+bool touch_profile_export_app(int n);
+void touch_profile_import_wait(int n);
+void touch_profile_import_poll(void);
+bool touch_profile_said(char *out, size_t size);
+// (1.0.2, T18, GU#258) A Show row of the settings ([Touch] Show*, TB_*) with the emulator-style layout in use: whether its
+// button of that layout shows (1, 0; -1 not that layout, or a setting it has no button for), and shown or hidden there
+// at once, as its editor's Hide (the layout in use and its profile's file written; false: not that layout, an editor open)
+int touch_emu_shown(int tb);
+bool touch_emu_show(int tb, bool on);
 // The layout profiles' images folder, where the players' own pictures for the buttons go (the runtime's spelling of a
 // path; runtime/pc_actions.c copies them in)
 void touch_pictures_dir(char *out, size_t size);

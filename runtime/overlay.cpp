@@ -35,6 +35,7 @@ static void ImGui_ImplVulkan_UpdateTexture(ImTextureData *) {}
 #include "touch.h"
 #include "forge.h"
 #include "hitchlog.h"
+#include "hunt_aids.h"
 #include "logwriter.h"
 #include "menu_confirm.h"
 #include "overlay.h"
@@ -43,6 +44,8 @@ static void ImGui_ImplVulkan_UpdateTexture(ImTextureData *) {}
 #include "hle/chat.h"
 #include "settings_locale.h"
 #include "settings_panel.h"
+#include "verify.h"
+#include "weapon_tree.h"
 
 #define LOG(...) rt_logf(__VA_ARGS__)  // (Windows: queued, the log's own thread writes it)
 
@@ -68,6 +71,7 @@ static float g_scale;
 // MHGU_PERF_OVERLAY_REUSE (read once, overlay_init): 1 frames of the touch controls alone that would come out the same
 // are not built again; 2 they are, and compared (a check); 0 every frame built (1, the default)
 static int g_perf_overlay_reuse;
+static bool g_perf_stats_reuse;  // (MHGU_PERF_STATS_REUSE, unset on: frames with the FPS plate drawn again too)
 static bool g_reuse_last;  // (the frame built last had the touch controls alone, and uploaded no texture)
 static uint32_t g_reuse_w, g_reuse_h;
 static uint64_t g_reuse_built_ns, g_reuse_log_ns, g_reuse_n[2];
@@ -194,6 +198,10 @@ static std::atomic<bool> g_menu_opened;  // (the player opened the settings menu
 #endif
 void overlay_toggle_settings(void) {
     if (!g_enabled || g_modal_open) return;  // (the thank-you first: closed, F1 and the chord work again)
+    if (g_settings_open && settings_panel_chat_floating()) {  // (1.0.2: the chat window afloat - the menu in its place)
+        settings_panel_chat_request(SETTINGS_CHAT_TO_MENU);
+        return;
+    }
     if (g_settings_open) { settings_panel_request_back(); return; }
 #ifndef __ANDROID__
     g_menu_opened = true;
@@ -205,6 +213,56 @@ void overlay_toggle_settings(void) {
 // A finger as the menus' mouse: SDL's own mouse events made from a touch, or runtime/touch.cpp's (to_menu), which it
 // makes by hand and gives no time
 static bool finger_mouse(SDL_MouseID which, Uint64 timestamp) { return which == SDL_TOUCH_MOUSEID || !timestamp; }
+// (1.0.2, after tabarong's floating chat) The chat window afloat over the game, worked with a desktop's mouse and keyboard
+// (a finger's: touch.cpp). A mouse button pressed on its controls (settings_panel_chat_claims: its header and tabs, the
+// text and Send, the grip, a row that does something, the lines' scroll strip) is the window's until it lets go, and so
+// are the pointer's moves meanwhile; pressed anywhere else it is the game's, and while Say something is typed it closes
+// the window first. The pointer's other moves go to both (the window lights what it is over). The keys and the text are
+// the game's - it goes on under the window -, but while Say something is typed in it; a key's release goes to both, so
+// nothing stays held
+enum { CHAT_ROUTE_MENU, CHAT_ROUTE_GAME, CHAT_ROUTE_BOTH };
+static bool g_chat_mouse;  // (a press on the window's controls, not let go yet)
+static int chat_route(const SDL_Event *e) {
+    SDL_Window *win = ui_window();
+    int ww = 0, wh = 0;
+    if (win) SDL_GetWindowSize(win, &ww, &wh);
+    auto on_window = [&](float x, float y) { return ww > 0 && wh > 0 && settings_panel_chat_claims(x / ww, y / wh); };
+    switch (e->type) {
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (finger_mouse(e->button.which, e->button.timestamp)) return CHAT_ROUTE_MENU;  // (touch.cpp chose it)
+        if (on_window(e->button.x, e->button.y)) {
+            g_chat_mouse = true;
+            return CHAT_ROUTE_MENU;
+        }
+        if (settings_panel_chat_typing()) {
+            settings_panel_chat_request(SETTINGS_CHAT_CLOSE);
+            LOG("[overlay] a click away from the chat window while typing: it closes\n");
+        }
+        return CHAT_ROUTE_GAME;
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (finger_mouse(e->button.which, e->button.timestamp)) return CHAT_ROUTE_MENU;
+        if (g_chat_mouse) {
+            g_chat_mouse = false;
+            return CHAT_ROUTE_MENU;
+        }
+        return CHAT_ROUTE_BOTH;
+    case SDL_EVENT_MOUSE_MOTION:
+        return g_chat_mouse || finger_mouse(e->motion.which, e->motion.timestamp) ? CHAT_ROUTE_MENU : CHAT_ROUTE_BOTH;
+    case SDL_EVENT_MOUSE_WHEEL:
+        return on_window(e->wheel.mouse_x, e->wheel.mouse_y) ? CHAT_ROUTE_MENU : CHAT_ROUTE_GAME;
+#ifndef __ANDROID__  // (a phone's keys - Back, its keyboard's - stay the menu's, as before)
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_TEXT_INPUT:
+        return settings_panel_chat_typing() ? CHAT_ROUTE_MENU : CHAT_ROUTE_GAME;
+    case SDL_EVENT_KEY_UP:
+        return settings_panel_chat_typing() ? CHAT_ROUTE_MENU : CHAT_ROUTE_BOTH;
+#endif
+    default:
+        return CHAT_ROUTE_MENU;
+    }
+}
+extern "C" bool overlay_chat_floating(void);
+extern "C" bool overlay_chat_typing(void);
 bool overlay_event(const SDL_Event *e) {
     if (!g_enabled) return false;
     if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && settings_panel_key((int)e->key.scancode)) return true;
@@ -232,6 +290,10 @@ bool overlay_event(const SDL_Event *e) {
         return true;
     }
     if (!g_open) return false;
+    // (1.0.2, after tabarong's floating chat) the chat window afloat (settings_panel.h), a desktop's mouse and keyboard:
+    // chat_route says whose each event is (the window's, the game's, or both)
+    const int route = overlay_chat_floating() ? chat_route(e) : CHAT_ROUTE_MENU;
+    if (route == CHAT_ROUTE_GAME) return false;
     SDL_Window *w = ui_window();
     float density = w ? SDL_GetWindowPixelDensity(w) : 1.0f;  // (ImGui works in the image's pixels)
     Ev v = {};
@@ -259,7 +321,7 @@ bool overlay_event(const SDL_Event *e) {
         bool port_key = (e->key.scancode >= SDL_SCANCODE_F1 && e->key.scancode <= SDL_SCANCODE_F12) ||
                         ((e->key.scancode == SDL_SCANCODE_RETURN || e->key.scancode == SDL_SCANCODE_KP_ENTER) &&
                          (e->key.mod & SDL_KMOD_ALT));
-        return !port_key;
+        return !port_key && route != CHAT_ROUTE_BOTH;
     }
     case SDL_EVENT_TEXT_INPUT:
         v.kind = Ev::TEXT;
@@ -273,7 +335,7 @@ bool overlay_event(const SDL_Event *e) {
         return false;
     }
     queue(v);
-    return true;
+    return route != CHAT_ROUTE_BOTH;
 }
 
 void overlay_pad(const OverlayPad *p) {
@@ -283,6 +345,8 @@ void overlay_pad(const OverlayPad *p) {
 
 bool overlay_enabled(void) { return g_enabled; }
 bool overlay_menu_open(void) { return g_open; }
+extern "C" bool overlay_chat_floating(void) { return g_settings_open && settings_panel_chat_floating(); }
+extern "C" bool overlay_chat_typing(void) { return overlay_chat_floating() && settings_panel_chat_typing(); }
 void overlay_open_forge(void) { g_forge_pending = true; }
 bool overlay_forge_typing(void) { return g_forge_typing.load(std::memory_order_relaxed); }
 
@@ -496,6 +560,9 @@ void overlay_init(const char *font_path, float font_size, int menu_key) {
         const char *e = getenv("MHGU_PERF_OVERLAY_REUSE");  // (read once: frame_once)
         g_perf_overlay_reuse = e ? std::clamp(atoi(e), 0, 2) : 1;  // (unset: on)
         if (g_perf_overlay_reuse) touch_reuse_begin();
+        const char *st = getenv("MHGU_PERF_STATS_REUSE");  // (=0: a frame with the FPS plate always built, as up to 1.0.1)
+        g_perf_stats_reuse = !(st && atoi(st) == 0);
+        if (st) LOG("[perf] MHGU_PERF_STATS_REUSE=%d\n", (int)g_perf_stats_reuse);
         if (e) LOG("[perf] MHGU_PERF_OVERLAY_REUSE=%d\n", g_perf_overlay_reuse);
     }
     g_enabled = true;
@@ -549,14 +616,11 @@ static void menu_hint(uint64_t now) {
     if (now - first < MENU_HINT_NS || notice_due(now) || settings_panel_credits_up()) return;
     done = true;
     int lang = config_language();
-    overlay_notice(settings_text(lang, "F1: settings"), settings_text(lang, "L3 and R3 together on a controller"));
+    overlay_notice(settings_text(lang, "F1: settings"), settings_text(lang, "+ and - together on a controller"));
     LOG("[overlay] notice: F1 opens the settings menu (MenuHintSeen = Off)\n");
 }
 #endif
 
-// A copy of the game's files cut short (romfs.c romfs_incomplete: short of the game's size but its movies, or empty files)
-// starts, then closes or draws black somewhere later (#106): a few seconds into each start, once nothing else is shown,
-// the player is told. Short by size, empty comes as 0 and the size is told; else the empty files.
 static const uint64_t ROMFS_NOTICE_NS = 8000000000ull;  // (after the first frame the overlay drew)
 static void romfs_notice(uint64_t now) {
     static uint64_t first;
@@ -773,6 +837,54 @@ static bool snap_same(const ImDrawData *dd) {
     }
     return true;
 }
+
+// ---- textures: the font's, the players' pictures on the buttons (touch.cpp) and the plugins'. Each one the backend
+// makes takes a descriptor of its pool, OVERLAY_TEXTURES of them (16 until 1.0: the 17th picture's descriptor failed,
+// the backend wrote into the one it did not get and the game closed - gu-native #237). A texture past the pool is not
+// made, and draws of a texture with no descriptor are left out of the copy the render thread draws (snap_textureless)
+static const int OVERLAY_TEXTURES = 256;
+static bool g_tex_full_said, g_tex_none_said;
+// A texture of a draw command: its descriptor (VK_NULL_HANDLE: none, not made or failed)
+static ImTextureID cmd_texture(const ImDrawCmd &c) { return c.TexRef._TexData ? c.TexRef._TexData->TexID : c.TexRef._TexID; }
+// The draws of a texture without a descriptor taken out of the copy (binding none faults the driver)
+static void snap_textureless(ImDrawList *d) {
+    for (int i = 0; i < d->CmdBuffer.Size;)
+        if (!d->CmdBuffer[i].UserCallback && cmd_texture(d->CmdBuffer[i]) == ImTextureID_Invalid) {
+            if (!g_tex_none_said) LOG("[overlay] a draw of a texture that has no descriptor left out\n"), g_tex_none_said = true;
+            d->CmdBuffer.erase(d->CmdBuffer.Data + i);
+        } else {
+            i++;
+        }
+}
+// The port's own textures handed back (overlay_retire_texture): kept a second more (a frame being drawn may still use
+// it), then destroyed by the backend in the frame's uploads below (WantDestroy, its unused frames past the frames in
+// flight), and once destroyed taken out of ImGui's list and deleted
+struct Retired {
+    ImTextureData *tex;
+    uint64_t ns;
+};
+static std::vector<Retired> g_retired;
+void overlay_retire_texture(ImTextureData *tex) {
+    if (tex) g_retired.push_back({tex, SDL_GetTicksNS()});
+}
+static void retired_step(uint64_t now) {
+    for (size_t i = 0; i < g_retired.size();) {
+        ImTextureData *t = g_retired[i].tex;
+        if (t->Status == ImTextureStatus_Destroyed) {
+            ImGui::UnregisterUserTexture(t);
+            IM_DELETE(t);
+            g_retired[i] = g_retired.back();
+            g_retired.pop_back();
+            continue;
+        }
+        if (t->Status != ImTextureStatus_WantDestroy && now - g_retired[i].ns >= 1000000000ull) {
+            t->WantDestroyNextFrame = true;  // (destroyed for good: not made again, as SetStatus would for a lost one)
+            t->SetStatus(ImTextureStatus_WantDestroy);
+            t->UnusedFrames = 1 << 20;
+        }
+        i++;
+    }
+}
 #ifdef __ANDROID__
 extern "C" bool ldn_net_up(void);
 extern "C" void vi_menu_hold(bool on);
@@ -782,7 +894,8 @@ extern "C" uint64_t vk_last_present_ns(void);
 // The settings menu, or the touch controls' layout editor opened from it, is open and the player plays alone
 // ([Application] PauseInMenu; never with others: a Local Play or hub network up)
 static bool menu_holds_game(void) {
-    return g_ready && ((g_settings_open && !g_modal_open) || touch_editor_open()) && config_live_pause_menu() && !ldn_net_up();
+    return g_ready && ((g_settings_open && !g_modal_open && !settings_panel_chat_floating()) || touch_editor_open()) &&
+           config_live_pause_menu() && !ldn_net_up();  // (1.0.2: not the chat window afloat - the game goes on under it)
 }
 #endif
 
@@ -790,6 +903,8 @@ void overlay_frame(void *cpu) {
     // (once a frame on the game's update thread: with [Application] PauseInBackground the game stops here while the app
     // is in the background, its clock held: runtime/hle/vi.c)
     vi_pause_game();
+    huntaids_frame();  // (the hunting aids' step, after the game's update: runtime/hle/huntaids.c)
+    weapontree_frame();  // (1.0.2: what the Smithy shows, for its weapon tree: runtime/hle/weapontree.c)
     frame_once(cpu);
 #ifdef __ANDROID__
     // (the settings menu open, playing alone: the game waits here, as on the console's HOME menu - gu-native #94. The menu
@@ -853,8 +968,11 @@ static void frame_once(void *cpu) {
     ImGuiIO &io = ImGui::GetIO();
     bool touch = touch_drawn();  // (hidden, the settings button still shows)
     bool stats = perfstats_visible();  // ([Performance] ShowStats: runtime/perfstats.cpp)
+    bool hunt = huntaids_any();  // (the hunting aids' numbers or bars: runtime/hunt_overlay.cpp)
     bool fading = settings_panel_fading();  // (the settings menu closed a moment ago: fading out, taking no input)
-    if (!open && !free_render && !notice && !plate && !chat && !chat_over && !touch && !stats && !credits && !fading) {  // (nothing to draw)
+    bool tree = weapon_tree_drawing();  // (1.0.2: the Smithy's weapon tree, runtime/weapon_tree_ui.cpp)
+    if (!open && !free_render && !notice && !plate && !chat && !chat_over && !touch && !stats && !hunt && !credits && !fading &&
+        !tree) {  // (nothing to draw)
         std::lock_guard<std::mutex> l(g_snap_lock);
         if (g_snap.Valid) snap_clear(), g_snap_seq++;
         apply_input(io);  // (keep the queue short)
@@ -863,15 +981,20 @@ static void frame_once(void *cpu) {
     }
     uint32_t w = g_disp_w, h = g_disp_h;
     if (!w || !h) return;
-    // MHGU_PERF_OVERLAY_REUSE=1: a frame with the touch controls alone (no menu, notice, chat, stats, credits or plugin's
+    // MHGU_PERF_OVERLAY_REUSE=1: a frame with the touch controls alone (no menu, notice, chat, credits or plugin's
     // drawing) whose controls would draw the very same lists as the frame built last (touch_draw_unchanged: nothing of
     // theirs moving, nothing they show changed) is not built again: the render thread draws the copy it has (g_snap), as
     // it does every frame. Once a second it is built anyway. =2, a check: such frames are built, compared with the copy
-    // (snap_same) and a difference logged
-    bool alone = touch && !open && !free_render && !notice && !plate && !chat && !chat_over && !stats && !credits && !fading && !g_modal_open &&
-                 !g_settings_open && !g_forge_open && !settings_panel_confirming();
+    // (snap_same) and a difference logged. The FPS plate ([Performance] ShowStats) may be there too (a phone, after
+    // 1.0.1) when its figures say what the copy's say (perfstats_same: they change twice a second); with it every frame
+    // was built, on this game thread. The Moto g06 at quest 101's camp, Low-end 40 %, 60 FPS, the plate on: 0 of ~3,470
+    // frames a minute drawn again, now ~3,300; the overlay's share of this thread 3.8 % -> 0.3 % (about 0.4 ms a frame);
+    // =2 compared 6,659 such frames, none differed. MHGU_PERF_STATS_REUSE=0: frames with the plate built, as before
+    bool alone = touch && !open && !free_render && !notice && !plate && !chat && !chat_over && !credits && !fading && !g_modal_open &&
+                 !g_settings_open && !g_forge_open && !settings_panel_confirming() && !tree;
     bool same = g_perf_overlay_reuse && alone && g_reuse_last && g_snap.Valid && w == g_reuse_w && h == g_reuse_h &&
-                now - g_reuse_built_ns < 1000000000ull && touch_draw_unchanged((float)w, (float)h);
+                now - g_reuse_built_ns < 1000000000ull && (!stats) &&
+                hunt_overlay_unchanged((float)w, (float)h) && touch_draw_unchanged((float)w, (float)h);
     if (g_perf_overlay_reuse && now - g_reuse_log_ns >= 60000000000ull) {
         if (g_reuse_log_ns)
             LOG("[perf] overlay: %llu frames built, %llu %s (a minute)\n", (unsigned long long)g_reuse_n[0],
@@ -1002,16 +1125,27 @@ static void frame_once(void *cpu) {
     if (plate && !g_modal_open && !g_settings_open) draw_plate(plate_title, plate_text, plate_alpha, scale);
     if (chat && !g_modal_open) draw_chat(line, now, scale);
     if (stats) perfstats_draw((float)w, (float)h);  // (under the touch controls, on the same background list)
-    if (touch) touch_draw((float)w, (float)h);  // (the touch controls: runtime/touch.cpp)
+    hunt_overlay_draw((float)w, (float)h);  // (the hunting aids' numbers and bars: after the plate, under the controls)
+    if (touch && !weapon_tree_is_open()) touch_draw((float)w, (float)h);  // (the touch controls: runtime/touch.cpp)
     if (chat_over) chat_port_draw((float)w, (float)h);  // (over them: the chat button, the last lines)
+    if (tree && !g_settings_open) weapon_tree_draw((float)w, (float)h);  // (1.0.2: over them, under the settings menu)
     ImGui::Render();
     settings_panel_after_render(ImGui::GetDrawData());
 
     ImDrawData *dd = ImGui::GetDrawData();
     bool uploaded = false;
+    retired_step(now);
+    int made = 0;  // (textures with a descriptor of the pool: OVERLAY_TEXTURES at most)
+    if (dd->Textures)
+        for (ImTextureData *tex : *dd->Textures) made += tex->BackendUserData != nullptr;
     if (dd->Textures)  // (texture uploads: on this thread, between the render thread's submissions)
         for (ImTextureData *tex : *dd->Textures)
             if (tex->Status != ImTextureStatus_OK) {
+                if (tex->Status == ImTextureStatus_WantCreate && made >= OVERLAY_TEXTURES) {  // (its draws left out)
+                    if (!g_tex_full_said) LOG("[overlay] %d textures already: no more made\n", made), g_tex_full_said = true;
+                    continue;
+                }
+                made += tex->Status == ImTextureStatus_WantCreate;
                 vk_lock();
                 uint64_t t0 = HITCH_ON ? hitch_now() : 0;
                 ImGui_ImplVulkan_UpdateTexture(tex);
@@ -1026,7 +1160,10 @@ static void frame_once(void *cpu) {
             dd->CmdListsCount, dd->TotalVtxCount, g_snap.CmdListsCount, g_snap.TotalVtxCount);
     g_reuse_last = alone && !uploaded, g_reuse_w = w, g_reuse_h = h, g_reuse_built_ns = now;
     snap_clear();
-    for (ImDrawList *list : dd->CmdLists) g_snap.CmdLists.push_back(list->CloneOutput());
+    for (ImDrawList *list : dd->CmdLists) {
+        g_snap.CmdLists.push_back(list->CloneOutput());
+        snap_textureless(g_snap.CmdLists.back());
+    }
     g_snap.CmdListsCount = dd->CmdListsCount;
     g_snap.TotalIdxCount = dd->TotalIdxCount;
     g_snap.TotalVtxCount = dd->TotalVtxCount;
@@ -1040,6 +1177,38 @@ static void frame_once(void *cpu) {
 
 // ------------------------------------------------------------------ drawing (render thread)
 static VkRenderPass g_pass;
+// An HDR10 window image ([Colour] HDR, nvn/vulkan/device.c): ImGui's fragment shader with its colour encoded for it, the
+// white at the paper white (BT.709 to BT.2020, SMPTE ST 2084; the SDR picture's gamma, 2.2, as the game's picture gets in
+// nvn/vulkan/shaders.c present.hdr, without the highlights' expansion). It blends in that encoding: an edge's soft pixels
+// a little different from SDR's, the colours the same.
+static float g_hdr_paper;
+static std::vector<uint32_t> g_hdr_frag;  // (its SPIR-V: ImGui keeps the pointer while it runs)
+extern "C" uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords);  // (shaders.c)
+static bool hdr_shader(float paper) {
+    char src[1400];
+    snprintf(src, sizeof src,
+             "#version 450 core\n"
+             "layout(location = 0) out vec4 fColor;\n"
+             "layout(set = 0, binding = 0) uniform texture2D _Texture;\n"
+             "layout(set = 1, binding = 0) uniform sampler _Sampler;\n"
+             "layout(location = 0) in struct { vec4 Color; vec2 UV; } In;\n"
+             "vec3 pq(vec3 l) {\n"
+             "  vec3 p = pow(max(l, vec3(0.0)), vec3(0.1593017578125));\n"
+             "  return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375));\n"
+             "}\n"
+             "void main() {\n"
+             "  vec4 c = In.Color * texture(sampler2D(_Texture, _Sampler), In.UV.st);\n"
+             "  vec3 l = mat3(0.6274039, 0.0690973, 0.0163914, 0.3292830, 0.9195404, 0.0880133, 0.0433131, 0.0113623, 0.8955953) * pow(max(c.rgb, vec3(0.0)), vec3(2.2));\n"
+             "  fColor = vec4(pq(l * %.6f), c.a);\n"
+             "}\n",
+             (double)paper);
+    size_t n = 0;
+    uint32_t *spv = vk_glsl_to_spirv(src, 1 /* STAGE_FRAGMENT */, "overlay.hdr.frag", &n);
+    if (!spv) return false;
+    g_hdr_frag.assign(spv, spv + n);
+    free(spv);
+    return true;
+}
 
 static void vk_check(VkResult r) {
     if (r < 0) LOG("[forge] ImGui Vulkan error %d\n", (int)r);
@@ -1049,7 +1218,8 @@ void overlay_draw(VkCommandBuffer cb, const OverlayTarget *t) {
 #ifndef MHGU_NULL_BACKEND
     if (!g_enabled) return;
     g_disp_w = t->width, g_disp_h = t->height;
-    if (t->pass != g_pass) {  // (the window's render pass: made once, again only if the window's format changes)
+    if (t->pass != g_pass) {  // (the window's render pass: made once, again only if the
+                                                             // window's format changes; or the HDR's white)
         if (g_pass) {
             g_ready = false;
             ImGui_ImplVulkan_Shutdown();
@@ -1062,13 +1232,14 @@ void overlay_draw(VkCommandBuffer cb, const OverlayTarget *t) {
         info.QueueFamily = t->qfam;
         info.Queue = t->queue;
         info.PipelineCache = t->cache;
-        info.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE * 2;
+        info.DescriptorPoolSize = OVERLAY_TEXTURES;  // (one a texture: the font's, the players' pictures, the plugins')
         info.MinImageCount = 2;
         info.ImageCount = 8;  // (vertex buffers in turn: more than the frames ever in flight)
         info.PipelineInfoMain.RenderPass = t->pass;
         info.PipelineInfoMain.Subpass = 0;
         info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
         info.CheckVkResultFn = vk_check;
+        g_hdr_paper = 0;
         if (!ImGui_ImplVulkan_Init(&info)) {
             LOG("[forge] ImGui's Vulkan renderer did not start: no overlay\n");
             g_enabled = false;
