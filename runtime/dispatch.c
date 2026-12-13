@@ -462,7 +462,7 @@ static void null_call_note(void) {
     int nl = romfs_last_reads(last, 6);
     for (int i = 0; i < nl; i++) LOG("[crash]   the game's file read %s: %s\n", i ? "before" : "last", last[i]);
     char first[256] = "";
-    int empty = 0, cut = verify_quick_cut(&empty, first, sizeof first);
+    int empty = 0, cut = 0;  // (iOS fork: verify_quick_cut not present)
     if (cut > 0)
         LOG("[crash]   the game folder's copy is incomplete: %d file(s) cut short, %d of them empty; the first: %s\n", cut,
             empty, first);
@@ -660,7 +660,8 @@ void rt_fatal_trace(void) {
                     c->r[i + 2], i + 3, c->r[i + 3]);
     }
     fflush(stderr);
-    plat_fatal_notice_why(g_fatal_why);
+    if (g_fatal_why) fprintf(stderr, "[crash] reason: %s\n", g_fatal_why);
+    plat_fatal_notice();
     signal(SIGABRT, SIG_DFL);
     abort();
 }
