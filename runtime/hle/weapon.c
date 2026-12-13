@@ -95,6 +95,51 @@ bool weapon_aim_action(uint32_t h) {
     return (st == 1 && no >= 45 && no <= 48) || (st == 2 && no == 16);
 }
 
+// A bow's own aim: its aiming mode (0010:012; with Bow Controls Type 1, R held, 0010:011 until a shot, 012 after it)
+// and a draw or a shot from it (0010:002 the draw, 000, 001, 003, 005, 013 as in weapon_gyro_aiming), with the bow's
+// camera up: the hunt camera's handler stopped (a draw from the stance runs it, and there the right stick turns the hunt
+// camera). There the game turns the aim by the right stick: its up and down the aim's pitch (hunter +0x14b8 and +0x14bc,
+// -100 .. 100; +0x2714 stays 0), its across the hunter's heading (+0x14a0), each axis past a dead zone of its own of
+// about half a tilt, and past it at once at half its speed (the PC, 2026-12-12, a bow, Bow Controls Type 2: a tilt of
+// 0.50 across nothing, 0.52 the heading 162 a 30 fps update, 1.0 312 - in between as the tilt; up, 0.45 nothing and 0.55
+// the pitch's): a tilt within 30 degrees of an axis turned the aim along that axis alone, and a slow turn not at all.
+// The game's camera invert option doesn't turn it (sGameControl +0x64 and the hunt camera's +0x97c set to 3: the same)
+bool weapon_bow_aiming(uint32_t h) {
+    if (weapon_ranged(h) != WEAPON_BOW || !(LD8(h + PL_FLAGS) & 1) || mousecam_hunt_camera()) return false;
+    uint32_t st = LD16(h + PL_ACT_ST), no = LD16(h + PL_ACT_NO);
+    return st == 0x10 && (no == 12 || no == 11 || no <= 3 || no == 5 || no == 13);
+}
+
+// (next) A bowgun's own aim, which the port turns as a bow's (hle/mousecam.c aim_turn): its quick aim and its scope
+// (weapon_aiming: 0001:045-048 with the gun's own camera up, 0002:016) and, R still held, the aim after a shot, a reload or
+// the empty magazine's click from it (0010:xxx, then 0001:000 with the gun's camera still up), until the hunt camera is
+// back (R let go) or another action comes. The game turns it as a bow's: up and down the pitch (+0x14b8 and +0x2714),
+// across the heading, each axis past a dead zone of half a tilt (the PC, 2026-12-12, a light and a heavy bowgun alike:
+// the quick aim across 0.52 209 a 30 fps update, 0.70 282, 1.0 403 - at once at half its speed -, up 2.0, 2.75, 3.9 aim
+// units; the same in the 0001:000 after a shot; the scope faster, 512 across and 6.0 up at a full tilt, 192 across at
+// 0.70). The 1.1 (A2) turned the pitch itself from the drag, the gyro and the mouse; across went on through the stick, so
+// a slow drag across, or the gyro's small turns, moved nothing. 1 the quick aim, 2 the scope (the weapon's command table
+// 40 a light bowgun's, 43 a heavy one's, 0 their quick aim: the player's +0x24ac, 2000 + n for its table n;
+// hle/movelog.c), 0 none. The hunter's update asks (aim_turn); the other threads read its answer (weapon_gun_aim_now)
+#define PL_CMD_TABLE 0x24acu
+static volatile int g_gun_aim;
+int weapon_gun_aiming(uint32_t h) {
+    static bool seen;  // (an aim of the gun's own since its camera came up)
+    int on = 0;
+    if (weapon_ranged(h) != WEAPON_BOWGUN || !(LD8(h + PL_FLAGS) & 1) || mousecam_hunt_camera()) {
+        seen = false;
+    } else {
+        uint32_t st = LD16(h + PL_ACT_ST), no = LD16(h + PL_ACT_NO);
+        if (weapon_aiming(h)) seen = true, on = 1;
+        else if (seen && (st == 0x10 || (st == 1 && no == 0))) on = 1;
+        else seen = false;
+        if (on && LD32(h + PL_CMD_TABLE) == (LD32(h) == VT_LIGHT ? 2040u : 2043u)) on = 2;
+    }
+    g_gun_aim = on;
+    return on;
+}
+int weapon_gun_aim_now(void) { return g_gun_aim; }
+
 // Aiming a bow or a bowgun, for the gyro (runtime/host_input.c gyro_update): a gun's quick aim and its scope (their own
 // camera up: weapon_aiming), its crouching fire (0010:026, 028, 029, 033); a bow's aiming mode (0010:012 a while: a shot
 // from the stance passes through it for a moment on its way back) and a shot taken from it (its draw 0010:002 and its
@@ -106,7 +151,9 @@ bool weapon_aim_action(uint32_t h) {
 // hunt camera's handler running: off, and on again only after a walk or another shot). The bow's draw, every action of
 // it seen on an RG406V with Fire held (2026-12-11, the gyro went off on the walk): 002 the draw standing, 013 walked (the
 // charge goes on while walking, 005 and 001 by turns as it walks on), 003 as the walk stops with Fire still held, then
-// 0010:000 for half a second and 005 again; 001 the shot. A dodge is 0001:006 or 056, never one of these
+// 0010:000 for half a second and 005 again; 001 the shot. A dodge is 0001:006 or 056, never one of these.
+// (next) With Bow Controls Type 1 the aiming mode is R held, 0010:011 until its first shot (012 after it): the gyro was off
+// there until a draw (the PC, 2026-12-12: R held 5 s, 011 throughout, the bow's own camera up)
 bool weapon_gyro_aiming(uint32_t h, uint64_t now_ns) {
     static uint64_t in_012, aim_ns, gun_ns;  // (0010:012 since then; the aiming mode last seen; a bowgun's aim last seen)
     static uint64_t stop_ns;         // (0010:003, a walked draw stopping, last seen: its 0010:000 after it is still the draw)
@@ -133,7 +180,7 @@ bool weapon_gyro_aiming(uint32_t h, uint64_t now_ns) {
         bool recent = gun_ns && now_ns - gun_ns < 1500000000ull;
         return aim || (recent && (weapon_aim_action(h) || st == 0x10));  // (a shot from the aim: its move)
     }
-    bool mode = st == 0x10 && no == 12;
+    bool mode = st == 0x10 && (no == 12 || no == 11);
     bool shot = st == 0x10 && (no == 1 || no == 2 || no == 3 || no == 5 || no == 13);
     if (st == 0x10 && no == 3) stop_ns = now_ns;
     if (st == 0x10 && no == 0 && stop_ns && now_ns - stop_ns < 1000000000ull) shot = true;  // (the stop's pause, Fire held)
@@ -150,6 +197,28 @@ bool weapon_gyro_aiming(uint32_t h, uint64_t now_ns) {
 // insect glaive, 14 charge blade, 15 a Prowler; no 5), -1 not known: its vtable's place among the sixteen that have
 // FN_DRAWN in slot 94 (the base class first, then uPlayerQuest00 .. 15 in that order), found once in main's data and
 // checked against the four this file knows (the touch buttons' pictures for a weapon: runtime/touch.cpp)
+// (1.2) The Hunter Arts' gauges, for the touch controls' art buttons (runtime/touch.cpp art_ring): s16[3] at +0x2758,
+// art 1's to art 3's as the game fills them, and s16[3] at +0x275e, each one's full value (0: no art in that slot). As
+// MHXX's (its hunter's +0x23b8 and +0x23be, mhxn docs/research/mhxx-arts.md), 0x3a0 later, as PL_FLAGS is (MHXX's
+// +0x23a8's bits). Found on the PC, quest 101 with a Great Sword and one art (Lion's Maw I): +0x2758 0, +0x275e 290
+// (0x122) at the quest's start; 0x91 written at +0x2758, the HUD's gauge for that art half full, 0x122 full, the art
+// ready. Ready: the gauge at its full value. The number of arts with a full value, 0 none (no hunter, a Prowler, values
+// that can't be a gauge's)
+#define PL_ARTS_GAUGE 0x2758u
+#define PL_ARTS_FULL  0x275eu
+int weapon_arts(uint32_t h, int gauge[3], int full[3]) {
+    int n = 0;
+    for (int k = 0; k < 3; k++) gauge[k] = full[k] = 0;
+    if (!h || weapon_prowler(h)) return 0;
+    for (int k = 0; k < 3; k++) {
+        int g = (int16_t)LD16(h + PL_ARTS_GAUGE + 2u * k), f = (int16_t)LD16(h + PL_ARTS_FULL + 2u * k);
+        if (f < 0 || f > 30000 || g < 0 || g > 30000) return 0;  // (not a gauge's: a hunter's layout not as known)
+        gauge[k] = g, full[k] = f;
+        n += f > 0;
+    }
+    return n;
+}
+
 int weapon_class(uint32_t h) {
     static uint32_t vts[16];
     static int n = -1;
