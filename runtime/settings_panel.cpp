@@ -5167,6 +5167,8 @@ void profile_other_rows(std::vector<Row> &r) {
 #ifdef __ANDROID__
         touch_profile_import_wait(n);
         ui_request_activity("importProfile");
+#elif defined(MHGU_IOS)
+        touch_profile_import_wait(n);
 #else
         pc_profile_import(n);
 #endif
