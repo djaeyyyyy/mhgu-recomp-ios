@@ -28,6 +28,7 @@
 #include <time.h>
 
 #include "../config.h"
+#include "../diag.h"
 #include "../hle.h"
 #include "../net/discord.h"
 #include "../net/net.h"
