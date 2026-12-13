@@ -22,6 +22,7 @@ void gather_init(void);
 #include "hle/mousecam.h"
 #include "kernel.h"
 #include "mods.h"
+#include "net/net.h"
 #include "app_actions.h"
 #include "net/discord.h"
 #include "savefolder.h"
@@ -94,6 +95,10 @@ static void boot(const char *root) {
     gather_init();
     flexcancel_init();
     rewards_init();  // ([Quest Rewards] SendAllRewards: every reward to the item box at once: runtime/hle/rewards.c)
+    questend_init();  // ([Comforts] EndWait: the wait after a quest ended with ZL+ZR held: runtime/hle/questend.c)
+    lanmode_init();  // (crossplay research, MHGU_NET_LAN: the engine's own LAN driver: runtime/net/lanmode.c)
+    xtrace_init();   // (crossplay research, MHGU_XTRACE: runtime/net/xtrace.c)
+    xpia_init();     // (crossplay, MHGU_XPLAY: runtime/net/xpia.c)
     mashrate_init();  // (mashing out of a stun at high frame rates: runtime/hle/mashrate.c)
     grass_init();  // ([Performance] Grass: the game's grass unit left out while Off: runtime/hle/grass.c)
     effects_init();  // ([Performance] Effects: the game's particle effects left out while Off: runtime/hle/effects.c)

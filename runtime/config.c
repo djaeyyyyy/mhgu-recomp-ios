@@ -63,7 +63,7 @@ _Static_assert(BIND_COMBO15 - BIND_COMBO1 + 1 == TOUCH_COMBOS, "a keybind for ea
 #define CONFIG_DEFAULT_FXAA 1
 #endif
 #define CONFIG_DEFAULT_VALUES DISPLAY_BORDERLESS, CONFIG_DEFAULT_SIZE, 0, 0, 60, 0, 1, 1, CONFIG_DEFAULT_FXAA, FACE_POSITION, 39500, "", 0, 1, 1, {{1, 1, 1, 1}, 2}, 1.0f, 0.0f, 1.0f, UI_CENTER, 1, 100, 0, 0, 100, MENU_CONFIRM_ORIGINAL, 1, 0, FSR_NATIVE, 0.8f, 0.8f, 1, 0.9f, 1, FSR_UP_3, UPDATES_ON, 1, 1.0f, 0, COMBO_LENIENT, "", "", "/", FXAA_ORIGINAL, 0, DEFAULT_BINDS, THEME_HUNTER, 1, 1, 1, TOUCH_AUTO, 1, 1.0f, 0.8f, 100, 1, 1, 0, 1, 0, 1, \
-    1, 0, 1, 1, TOUCH_SHOW_DEFAULT, 0, {{0}}, {PADB_NONE}, "Auto", 0, 1, 1, 1, 0, 1, {{0}}, {{0}}, 0, 1.0f, 1
+    1, 0, 1, 1, TOUCH_SHOW_DEFAULT, 0, {{0}}, {PADB_NONE}, "Auto", 0, 1, 1, 1, 0, 1, {{0}}, {{0}}, 0, 1.0f, 1, .end_wait_hold = 1.0f
 // (in Config's order, config.h: a new field there needs its value here, in its place - shadows, adreno_fix, bloom, reverb before
 // touch_show: without them the touch buttons' defaults moved two places and most buttons were off; after touch_show the
 // thank-you not shown yet, then the combined buttons, none, gpu, the menu's hint not seen yet, the mouse in the game's
@@ -677,6 +677,14 @@ static const char DEFAULT_INI[] =
     "; Default: Off\n"
     "Crossplay = Off\n"
     "\n"
+    "; Play with MHXX players (with Crossplay = Off): On makes the hubs you create and search crossplay hubs on the hub\n"
+    "; server above (no Key: MHXX has none), with the players of the MHXX port (Monster Hunter XX 1.4, phones and PCs)\n"
+    "; and of this app who have it on. Players who have it Off don't see these hubs, and you don't see theirs. While it is\n"
+    "; on the game plays as the original: no small monster sync, monster HP settings or Village quests in the Hub. On\n"
+    "; the same Wi-Fi these hubs also meet with no server; with Server = Off, only there. From the next start.\n"
+    "; Default: Off\n"
+    "PlayWithMHXX = Off\n"
+    "\n"
     "; The room (Crossplay = Rooms): host or host:port (default port 24872), its password if it has one, and your\n"
     "; nickname in it (4 to 20 letters, digits, spaces, '.', '_', '-'; empty: Hunter-<4 digits>)\n"
     "Room =\n"
@@ -724,6 +732,25 @@ static const char DEFAULT_INI[] =
     "; still works; standing still, the flex plays whole. Off: the whole flex, as the game does\n"
     "; Default: Off\n"
     "FlexCancel = Off\n"
+    "\n"
+    "; B while sharpening ends it at once and rolls, as in the newer games (the weapon is sharpened at the stone's last\n"
+    "; stroke: not before it). Off: the whole sharpening, as the game does\n"
+    "; Default: Off\n"
+    "SharpenCancel = Off\n"
+    "\n"
+    "; The rewards screen after a quest doesn't count down: take your time choosing. Off: it counts down, as the game\n"
+    "; does\n"
+    "; Default: Off\n"
+    "RewardsNoTimeLimit = Off\n"
+    "\n"
+    "; Buttons held together to end the wait before the return after a quest (the carving time), as if it had run out.\n"
+    "; Online it ends once every player with the port has held them. ZL+ZR, L+R or Off\n"
+    "; Default: ZL+ZR\n"
+    "EndWait = ZL+ZR\n"
+    "\n"
+    "; How long they are held, in seconds (0.5 to 5), so nobody ends the quest by accident\n"
+    "; Default: 1.0\n"
+    "EndWaitHold = 1.0\n"
     "\n"
     "[Quest Rewards]\n"
     "; At the end of a quest, choosing Send to the Item Box in the Quest Rewards menu sends every reward at once, through\n"
@@ -1153,6 +1180,7 @@ const ConfigSetting g_settings[] = {
     // crossplay with emulators (runtime/net/net.h: XPLAY_*, xroom.c, ryuldn.c)
     {"Multiplayer", "Crossplay", SET_CHOICE, F(crossplay), 0, 0, 0,
      "Off|no|false|0,Rooms|yuzu|eden|citron|sudachi|suyu|1,Ryujinx|ryubing|ldn|2", NULL, false, ERR_XPLAY},
+    ON_OFF("Multiplayer", "PlayWithMHXX", play_with_mhxx, true),  // (crossplay with MHXX: runtime/net/xpia.c, at the start)
     {"Multiplayer", "Room", SET_TEXT, F(xroom), sizeof g_config.xroom, 0, 0, NULL, NULL, false, ERR_XPLAY},
     {"Multiplayer", "RoomPassword", SET_TEXT, F(xroom_password), sizeof g_config.xroom_password, 0, 0, NULL, NULL, false,
      ERR_XPLAY},
@@ -1184,6 +1212,11 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Discord", "ShowHunter", discord_hunter, false),
     ON_OFF("Bonus Content", "BonusContent", bonus_content, true),
     ON_OFF("Comforts", "FlexCancel", flex_cancel, false),  // (runtime/hle/flexcancel.c reads it as it acts)
+    ON_OFF("Comforts", "SharpenCancel", sharpen_cancel, false),  // (flexcancel.c reads it as it acts too)
+    ON_OFF("Comforts", "RewardsNoTimeLimit", rewards_no_limit, false),  // (runtime/hle/rewards.c reads it as it acts)
+    {"Comforts", "EndWait", SET_CHOICE, F(end_wait), 0, 0, 0, "ZL+ZR|zlzr,L+R|lr,Off|none", NULL, false, ERR_MISC},
+    {"Comforts", "EndWaitHold", SET_FLOAT, F(end_wait_hold), 0, END_WAIT_HOLD_MIN, END_WAIT_HOLD_MAX, NULL, NULL, false,
+     ERR_MISC},  // (runtime/hle/questend.c reads both as it acts)
     {"Audio", "Volume", SET_INT, F(volume), 0, 0, 100, NULL, NULL, false, ERR_MISC},
     ON_OFF("Audio", "MuteInBackground", mute_in_background, false),
     ON_OFF("Audio", "Reverb", reverb, false),

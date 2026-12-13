@@ -969,8 +969,13 @@ bool equal(const Config &a, const Config &b) {
     SAME(face_buttons);
     SAME(ldn_port);
     SAME(sync_small_monsters);
+    SAME(play_with_mhxx);  // (1.0.2.6: Multiplayer, Play with MHXX players)
     SAME(bonus_content);
     SAME(flex_cancel);  // (Gameplay > Comforts)
+    SAME(sharpen_cancel);
+    SAME(rewards_no_limit);
+    SAME(end_wait);  // (Gameplay, After a quest)
+    SAME(end_wait_hold);
     SAME(village_in_hub);
     SAME(send_all_rewards);
     SAME(gather_all);
@@ -1832,6 +1837,48 @@ void reset_crossplay() {  // (Play online with: its own entry, on Multiplayer)
 }
 MENU_ENTRY("multiplayer/crossplay", 10, crossplay_rows, reset_crossplay, []() { return s.draft.crossplay != 0; });
 MENU_ENTRY("multiplayer", 3, crossplay_choice_row, []() { s.draft.crossplay = config_defaults().crossplay; });
+// (1.0.2.6) Play with MHXX players: with Play online with on this app's hubs, the hubs are crossplay hubs with the MHXX
+// port's players (runtime/net/xpia.c, the hub server's link 0x3800); the port's additions their game lacks go off
+bool mhxx_on() { return s.draft.play_with_mhxx && s.draft.crossplay == XPLAY_OFF; }
+void mhxx_off_note(std::vector<Row> &r) {
+    if (mhxx_on())
+        note(r, "xplay.mhxx.off", xl("Off while Play with MHXX players is on (Multiplayer).",
+                                     "Apagado mientras Jugar con jugadores de MHXX está activado (Multijugador)."));
+}
+void play_with_mhxx_row(std::vector<Row> &r) {
+    Config &c = s.draft;
+    if (c.crossplay != XPLAY_OFF) return;  // (emulators' rooms or Ryujinx: not this app's hubs)
+    add_bool(r, "xplay.mhxx", "Play with MHXX players", &c.play_with_mhxx, ini("PlayWithMHXX"));
+    r.back().title = xl("Play with MHXX players", "Jugar con jugadores de MHXX");
+    r.back().help = xl("On: the hubs you create and search go through the crossplay link of the hub server below, with "
+                       "the players of the MHXX port (Monster Hunter XX 1.4, phones and PCs) and of this app who have it "
+                       "on. With Hub server as it comes they go through " XPLAY_DEFAULT_SERVER ", another community "
+                       "server run by players, as the default lists MHGU's own hubs only (the MHXX app's default is the "
+                       "same). Players who have it off don't see these hubs, and you don't see theirs. The matchmaking key "
+                       "isn't used for them (MHXX has none). While it is on the game plays as the original: Sync small "
+                       "monsters, the monster HP settings and Village quests in the Hub are off. On the same Wi-Fi the hubs "
+                       "also meet with no server; with the server Off, only there. From the next start.",
+                       "Activado: las salas que creas y buscas van por el enlace de juego cruzado del servidor de salas de "
+                       "abajo, con los jugadores del port de MHXX (Monster Hunter XX 1.4, teléfonos y PC) y de esta app "
+                       "que lo tengan activado. Con Servidor de salas como viene van por " XPLAY_DEFAULT_SERVER ", otro "
+                       "servidor de la comunidad que mantienen jugadores, porque el predeterminado solo lista las salas de "
+                       "MHGU (la app de MHXX trae el mismo). Quienes lo tienen apagado no ven estas salas, ni tú las "
+                       "suyas. La clave de emparejamiento no se usa para ellas (MHXX no tiene). Mientras está activado el "
+                       "juego funciona como "
+                       "el original: Sincronizar monstruos pequeños, los ajustes de vida de los monstruos y las misiones "
+                       "de la Aldea en la sala quedan apagados. En la misma Wi-Fi las salas también se encuentran sin "
+                       "servidor; con el servidor en Ninguno, solo ahí. Desde el próximo inicio.");
+    if (xpia_server_refused())  // (the hub server answered that it doesn't take the crossplay link: runtime/net/xpia.c)
+        note(r, "xplay.mhxx.refused",
+             xpia_server_refused_default()
+                 ? xl("This hub server doesn't host crossplay hubs yet (it only lists MHGU's). Choose another server in Hub server.",
+                      "Este servidor de salas todavía no aloja salas de juego cruzado (solo lista las de MHGU). Elige otro "
+                      "servidor en Servidor de salas.")
+                 : xl("This hub server doesn't host crossplay hubs (it answered: another version). Choose another server in Hub server.",
+                      "Este servidor de salas no aloja salas de juego cruzado (respondió: otra versión). Elige otro servidor "
+                      "en Servidor de salas."));
+}
+MENU_ENTRY("multiplayer", 4, play_with_mhxx_row, []() { s.draft.play_with_mhxx = config_defaults().play_with_mhxx; });
 // The hub server and key being edited: checked as the page shows them (once the notice about playing online was
 // closed: settings_panel_online_ok) and on request (runtime/net/ldn.c); the value: the server's last known state, from
 // the check or from the game's own searches and hubs
@@ -1871,6 +1918,14 @@ void hub_check(std::vector<Row> &rows) {
         online_then(server, []() { ldn_hub_check(s.draft.ldn_server, s.draft.ldn_key); });
     };
     rows.push_back(std::move(r));
+    // (1.0.2.6) It answered "another version" (errVersion): a server that doesn't take this port's link protocol (another
+    // port's, or one that only lists other games' hubs) - not one that is down, so trying again changes nothing
+    if (status == HUB_VERSION)
+        note(rows, "server.check.why",
+             xl("This hub server answered that it runs another version: it doesn't host this app's hubs (another port's "
+                "server, for one). Choose another server in Hub server.",
+                "Este servidor de salas respondió que usa otra versión: no aloja las salas de esta app (el servidor de "
+                "otro port, por ejemplo). Elige otro servidor en Servidor de salas."));
 }
 // The keybinds' rows (config.h BIND_*): what each is called
 const char *const bind_titles[] = {"Move forward", "Move back", "Move left", "Move right", "Walk", "Camera up",
@@ -2633,6 +2688,31 @@ MENU_ENTRY("graphics/advanced", 50, cache_clear_row);
 // MH4U for Android has the same option, name and texts). Off: one reward an A, as the game does.
 void rewards_rows(std::vector<Row> &r) {
     header(r, "rewards.header", en_es("After a quest", "Al terminar una misión"));
+    add_choice(r, "end.wait", en_es("End the wait (held)", "Terminar la espera (mantener)"), s.draft.end_wait,
+               {"ZL+ZR", "L+R", tr("Off")}, [](int v) { s.draft.end_wait = std::clamp(v, 0, (int)END_WAIT_OFF); },
+               ini("EndWait"));
+    r.back().help = en_es("Buttons held together to end the wait before the return, the carving time, as if it had run "
+                          "out. Online it ends once every player with the port has held them.",
+                          "Botones mantenidos juntos para terminar la espera antes de volver, el tiempo para tallar, como "
+                          "si se hubiera acabado. En línea termina cuando todos los jugadores con el port los mantuvieron.");
+    {
+        float hold = std::clamp(s.draft.end_wait_hold, END_WAIT_HOLD_MIN, END_WAIT_HOLD_MAX);
+        char text[16];
+        snprintf(text, sizeof text, "%.1f s", hold);
+        Row row;
+        row.id = "end.hold";
+        row.title = en_es("Hold for", "Mantener durante");
+        row.value = text;
+        row.number = true;
+        keyed(row, ini("EndWaitHold"));
+        row.enabled = s.draft.end_wait != END_WAIT_OFF;
+        row.adjust = [hold](int d) {
+            s.draft.end_wait_hold = std::clamp(hold + d * .5f, END_WAIT_HOLD_MIN, END_WAIT_HOLD_MAX);
+        };
+        row.help = en_es("How long they are held, so nobody ends the quest by accident.",
+                         "Cuánto tiempo se mantienen, para que nadie termine la misión sin querer.");
+        r.push_back(std::move(row));
+    }
     add_bool(r, "rewards.all", en_es("Send all to the box", "Enviar todo a la caja"),
              &s.draft.send_all_rewards, ini("SendAllRewards"));
     r.back().help = en_es("At the end of a quest, the game's Send to the Item Box sends every reward at once, as in the newer "
@@ -2666,7 +2746,10 @@ void shortcut_row(std::vector<Row> &r) {
                           "Pone un acceso directo al juego en la pantalla de inicio, con una imagen que elijas de tu teléfono "
                           "y el nombre que quieras. El ícono propio de la app queda como está.");
 }
-void reset_rewards() { s.draft.send_all_rewards = config_defaults().send_all_rewards; }
+void reset_rewards() {
+    Config f = config_defaults();
+    s.draft.send_all_rewards = f.send_all_rewards, s.draft.end_wait = f.end_wait, s.draft.end_wait_hold = f.end_wait_hold;
+}
 // 1.0.1, the owner's idea: one gather at a gathering point gives all it had left (runtime/hle/gather.c; MH4U for Android
 // has the same option, name and texts). Off: one item a gather, as the game does.
 void gather_rows(std::vector<Row> &r) {
@@ -2706,6 +2789,31 @@ void flex_row(std::vector<Row> &r) {
 }
 void reset_flex() { s.draft.flex_cancel = config_defaults().flex_cancel; }
 MENU_ENTRY("gameplay/comforts", 20, flex_row, reset_flex);
+// 1.0.2.6, the MT ports' comforts (MH4U's, MH3U's and MHXX's for Android: the same rows, names and order on this page; the
+// owner: the four ports alike), each off by default: B cancels sharpening (runtime/hle/flexcancel.c) and No time limit on
+// rewards (runtime/hle/rewards.c). Their Hold A to gather is the game's own here: no row (runtime/hle/flexcancel.c)
+void sharpen_row(std::vector<Row> &r) {
+    add_bool(r, "comforts.sharpen", en_es("B cancels sharpening", "B cancela el afilado"), &s.draft.sharpen_cancel,
+             ini("SharpenCancel"));
+    r.back().help = en_es("B while sharpening rolls out of it, as in the newer games. The weapon is sharpened at the "
+                          "stone's last stroke: rolled out before it, it isn't. Off: the whole sharpening, as the game does "
+                          "it.",
+                          "B mientras afilas rueda y deja de afilar, como en los juegos más nuevos. El arma se afila con la "
+                          "última pasada de la piedra: si ruedas antes, no se afila. Apagado: el afilado entero, como lo "
+                          "hace el juego.");
+}
+void reset_sharpen() { s.draft.sharpen_cancel = config_defaults().sharpen_cancel; }
+MENU_ENTRY("gameplay/comforts", 30, sharpen_row, reset_sharpen);
+void rewards_time_row(std::vector<Row> &r) {
+    add_bool(r, "comforts.rewards", en_es("No time limit on rewards", "Recompensas sin tiempo"), &s.draft.rewards_no_limit,
+             ini("RewardsNoTimeLimit"));
+    r.back().help = en_es("The rewards screen after a quest no longer counts down: take your time choosing. Off: it counts "
+                          "down, as the game does it.",
+                          "La pantalla de recompensas después de una misión ya no tiene cuenta regresiva: elige con calma. "
+                          "Apagado: cuenta hacia atrás, como lo hace el juego.");
+}
+void reset_rewards_time() { s.draft.rewards_no_limit = config_defaults().rewards_no_limit; }
+MENU_ENTRY("gameplay/comforts", 40, rewards_time_row, reset_rewards_time);
 // ---------------------------------------------------------------- the pages and their entries (MENU.md)
 // Each option of the menu, as an entry on its page; the pages one level down, each with its row's place on the page
 // above. Other options join with a MENU_ENTRY of their own (MENU.md: the places kept for 1.0's)
@@ -4012,10 +4120,14 @@ MENU_ENTRY("gameplay", 40, rows_gameplay_40, reset_gameplay_40);
 // Gameplay > Monster health
 void rows_gameplay_health_10(std::vector<Row> &r) {
     Config &c = s.draft;
-    for (int i = 0; i < 4; i++)
+    mhxx_off_note(r);
+    for (int i = 0; i < 4; i++) {
         number(r, "hp." + std::to_string(i), std::to_string(i + 1) + " " + tr(i == 0 ? "Hunter" : "Hunters"), &c.hp.scale[i],
                lo("1Player"), hi("1Player"), .05f, ini("1Player"));
+        r.back().enabled = !mhxx_on();
+    }
     number(r, "hp.village", tr("Village quests in Hub"), &c.hp.village, lo("HubHP"), hi("HubHP"), .05f, ini("HubHP"));
+    r.back().enabled = !mhxx_on();
 #ifndef __ANDROID__  // (a phone: not worth a row)
     const char *per_quest =
         tr("HP multipliers for single quests, by their quest ID: in those quests they are used instead of the ones above.");
@@ -4116,8 +4228,11 @@ void reset_multiplayer_lan_10() {
 }
 MENU_ENTRY("multiplayer/lan", 10, rows_multiplayer_lan_10, reset_multiplayer_lan_10);
 void rows_multiplayer_hub_10(std::vector<Row> &r) {
+    mhxx_off_note(r);
     add_bool(r, "sync", "Sync small monsters", &s.draft.sync_small_monsters, ini("SyncSmallMonsters"));
+    r.back().enabled = !mhxx_on();
     add_bool(r, "village", "Village quests in Hub", &s.draft.village_in_hub, ini("VillageQuestsInHub"));
+    r.back().enabled = !mhxx_on();
 }
 void reset_multiplayer_hub_10() {
     Config f = config_defaults();
@@ -5173,8 +5288,8 @@ const PhoneHelp PHONE_HELP[] = {
     {"GyroSensitivity", "How far the aim turns for a turn of the phone or the controller: 1.0x the same angle.",
      "Cuánto gira la mira por cada giro del teléfono o del mando: 1.0x, el mismo ángulo."},
     {"Join", "A host's IP address, to play over a VPN. Empty: searches your network.", "La dirección IP de un anfitrión, para jugar por VPN. Vacío: busca en tu red."},
-    {"Server", "The server that lists hubs over the internet: everyone who uses the same one finds the others' hubs when they search for hubs in the game, with no ports to open. The default, " LDN_DEFAULT_SERVER ", is run by players, not by this project. Custom: type another (a name or IP, and :port if it is not 39510). Off: only your local network. The servers you type and save stay in this list, the last one first (up to 24): the × beside one takes it out (with a controller, the button that saves).",
-     "El servidor que lista las salas por internet: todos los que usan el mismo encuentran las salas de los demás al buscar salas en el juego, sin abrir puertos. El predeterminado, " LDN_DEFAULT_SERVER ", lo mantienen jugadores, no este proyecto. Otro: escribe otro (un nombre o una IP, y :puerto si no es el 39510). Ninguno: solo tu red local. Los servidores que escribes y guardas quedan en esta lista, el último primero (hasta 24): la × a su lado lo quita (con un mando, el botón que guarda)."},
+    {"Server", "The server that lists hubs over the internet: everyone who uses the same one finds the others' hubs when they search for hubs in the game, with no ports to open. The default, " LDN_DEFAULT_SERVER ", is run by players, not by this project; it lists MHGU's hubs only, so with Play with MHXX players on, the crossplay hubs go through " XPLAY_DEFAULT_SERVER " instead, another community server. Custom: type another (a name or IP, and :port if it is not 39510): crossplay uses it too. Off: only your local network. The servers you type and save stay in this list, the last one first (up to 24): the × beside one takes it out (with a controller, the button that saves).",
+     "El servidor que lista las salas por internet: todos los que usan el mismo encuentran las salas de los demás al buscar salas en el juego, sin abrir puertos. El predeterminado, " LDN_DEFAULT_SERVER ", lo mantienen jugadores, no este proyecto; solo lista las salas de MHGU, así que con Jugar con jugadores de MHXX activado las salas de juego cruzado van en cambio por " XPLAY_DEFAULT_SERVER ", otro servidor de la comunidad. Otro: escribe otro (un nombre o una IP, y :puerto si no es el 39510): el juego cruzado también lo usa. Ninguno: solo tu red local. Los servidores que escribes y guardas quedan en esta lista, el último primero (hasta 24): la × a su lado lo quita (con un mando, el botón que guarda)."},
     {"Key", "On the hub server, only players with the same key see each other's hubs: agree on one with your friends. Public: no key, the public hubs. The keys you type and save stay in this list, the last one first (up to 24): the × beside one takes it out (with a controller, the button that saves).",
      "En el servidor de hubs, solo los jugadores con la misma clave ven los hubs de los demás: acuerden una con tus amigos. Pública: sin clave, los hubs públicos. Las claves que escribes y guardas quedan en esta lista, la última primero (hasta 24): la × a su lado la quita (con un mando, el botón que guarda)."},
     {"1Player", "The health of large monsters in Hub quests, by number of hunters. When you join a hub, the host's values are used.",
