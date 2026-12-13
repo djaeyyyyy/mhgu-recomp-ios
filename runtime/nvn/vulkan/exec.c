@@ -3769,6 +3769,14 @@ static char *ps1_fs(const char *src, uint32_t affine) {
 // (Measured on the PC, Jurassic Frontier's area 4: a plant behind the hunter faded at 500..800, the hunter's feet nearer.)
 //   MHGU_NEAR_LEAVES=<in>,<out>  (tests) other distances; MHGU_NEAR_LEAVES_RINGS=<n>: bands n deep, every other one left
 //                                out (how far things are); MHGU_CONTROL "nearleaves 0|1": the option off or on
+static bool ps1_world(void) {
+    if (!st.ds[0] || st.ds[2] == 8 || !st.rt.depth) return false;  // (8: Always)
+    if (st.rt.depth->width == g_render_size[0] && st.rt.depth->height == g_render_size[1]) return true;
+    for (int i = 0; i < st.rt.ncolor; i++)
+        if (st.rt.color[i]) return true;
+    return false;
+}
+
 #define NEAR_GLSL 3
 #define PS1_NEAR_GLSL 4
 #define NEAR_IN 90.0f
@@ -5512,7 +5520,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
             if (shadow_far(e->tex)) {  // (Shadows Off: a skipped atlas, never read)
                 TexBackend *ab = e->tex->backend;
                 VkImageView fv = vk_far_depth_view(ab->format, ab->aspect, stx->type);
-                if (fv) view = fv, tb = NULL;
+                if (fv) view = fv;
             }
             for (int k = 0; k < nfeedback; k++)
                 if (e->tex == feedback_tex[k] && (stx->type == TEXTYPE_2D || stx->type == TEXTYPE_2D_ARRAY)) {
