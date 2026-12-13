@@ -36,6 +36,9 @@
 #include <os/proc.h>  // os_proc_available_memory (iOS 13+)
 #endif
 
+#include "../../diag.h"
+#include "../../colour_filter.h"
+#include "../../vignette.h"
 #include "../../kernel.h"
 #include "fsr.h"
 #include "shaders.h"
@@ -68,7 +71,7 @@ static _Atomic int stat_compiles;
 // (translate, GLSL -> SPIR-V + modules, pipeline), request -> ready latency, the slowest frame (exec thread's view)
 static uint64_t stat_skip_prog, stat_skip_pipe, stat_skip_frames, stat_waited_ns, stat_waits, stat_rescued, stat_frame_max;
 // The render passes' power switches (measured in 0.1.9's perf pass and on by default, FMTLIST aside; its MHGU_PERF_<NAME> set
-// in the environment, env.txt on a phone; read once, in vk_exec_init, and named in the log when on). CLAUDE.md lists them.
+// in the environment, env.txt on a phone; read once, in vk_exec_init, and named in the log when on).
 // The same struct holds the translator's per-draw switches (perf_init, below).
 static struct {
     bool getenv, drvtab, texscan, textime, pipememo, lazyidx, idxcopy, dynubo;  // (the per-draw switches: perf_init)
@@ -202,6 +205,9 @@ typedef struct {
     LostPass pass[LOST_PASSES];
     uint32_t prog[LOST_PROGS][2];  // (vertex and fragment code addresses)
     uint8_t prog_pass[LOST_PROGS];  // (the pass it drew in, 255 past LOST_PASSES)
+    uint32_t up_bufs, up_imgs, big_w, big_h;
+    uint64_t up_buf_bytes, up_img_bytes;
+    int big_fmt;
 } LostRec;
 static LostRec lost_rec[SUBS];
 static void lost_reset(int slot, uint64_t seq) { memset(&lost_rec[slot], 0, sizeof lost_rec[slot]); lost_rec[slot].seq = seq; }
@@ -224,7 +230,21 @@ static void lost_prog(uint64_t vs, uint64_t fs) {
     if (r->nprog < LOST_PROGS)
         r->prog[r->nprog][0] = (uint32_t)vs, r->prog[r->nprog][1] = (uint32_t)fs, r->prog_pass[r->nprog++] = pass;
 }
-static void lost_report(const char *where);
+static uint64_t stat_img_bytes;  // (the minute's line in backend_execute: the bytes copied into images)
+void vk_lost_upload(bool image, uint64_t bytes, uint32_t w, uint32_t h, int fmt) {
+    LostRec *r = &lost_rec[cur_sub];
+    if (!image) {
+        r->up_bufs++, r->up_buf_bytes += bytes;
+        return;
+    }
+    r->up_imgs++, r->up_img_bytes += bytes;
+    stat_img_bytes += bytes;
+    if ((uint64_t)w * h > (uint64_t)r->big_w * r->big_h) r->big_w = w, r->big_h = h, r->big_fmt = fmt;
+}
+void vk_lost_window_pass(uint32_t w, uint32_t h, int fmt) { lost_pass(w, h, (VkFormat)fmt, 1, (VkFormat)-1, 1); }
+static void lost_report_as(const char *what, const char *where);
+static void lost_report_slow(uint64_t seq);
+#define lost_report(where) lost_report_as("device lost", where)
 volatile int g_fake_lost;  // (test) MHGU_CONTROL "devicelost": the next submission with a pass says the device was lost
 
 // Depth (and stencil) copies: whether the GPU can copy that format at all (textures.c depth_format: a driver may lack it,
@@ -265,8 +285,10 @@ static void *fence_thread(void *arg) {
         pthread_mutex_unlock(&fence_lock);
         VkFence f = seq_fence[seq % SUBS];
         VkResult r;
-        while ((r = vkWaitForFences(g_vk.dev, 1, &f, VK_TRUE, 10ull * 1000000000ull)) == VK_TIMEOUT)
+        while ((r = vkWaitForFences(g_vk.dev, 1, &f, VK_TRUE, 10ull * 1000000000ull)) == VK_TIMEOUT) {
             LOG("[vk] GPU did not finish submission %llu within 10 s (device lost?)\n", (unsigned long long)seq);
+            lost_report_slow(seq);
+        }
         if (r != VK_SUCCESS) {
             if (vk_exiting()) return NULL;
             if (r == VK_ERROR_DEVICE_LOST) lost_report("vkWaitForFences");
@@ -329,7 +351,10 @@ void vk_wait_seq(uint64_t seq) {
         if (seq >= submit_seq) atomic_fetch_add(&stat_w_drain[site], 1);
         if (HITCH_ON) hitch_add(HC_GPU_OTHER + site, d_, 0);  // ((debug) MHGU_HITCHLOG: the sites in the same order)
     }
-    if (r == VK_TIMEOUT) LOG("[vk] GPU did not finish submission %llu within 10 s (device lost?)\n", (unsigned long long)seq);
+    if (r == VK_TIMEOUT) {
+        LOG("[vk] GPU did not finish submission %llu within 10 s (device lost?)\n", (unsigned long long)seq);
+        lost_report_slow(seq);
+    }
     else if (r != VK_SUCCESS) {
         if (r == VK_ERROR_DEVICE_LOST) lost_report("vkWaitSemaphores");
         FATAL("vkWaitSemaphores: %d (device lost)\n", r);
@@ -471,6 +496,9 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal) {
     if (g_fake_lost && sr == VK_SUCCESS && s->main_begun && lost_rec[cur_sub].passes) sr = VK_ERROR_DEVICE_LOST;  // (test: "devicelost")
     if (sr != VK_SUCCESS) {
         if (sr == VK_ERROR_DEVICE_LOST) lost_report("vkQueueSubmit");
+        // (a PowerVR GE8320's -2 after 4 tries, its driver's "RGXQueueTransfer ... NOT_SUPPORTED" for a copy: the same
+        // report says what that submission and the ones before it held, its copies and uploads too)
+        if (sr == VK_ERROR_OUT_OF_DEVICE_MEMORY || sr == VK_ERROR_OUT_OF_HOST_MEMORY) lost_report_as("submission refused", "vkQueueSubmit");
         FATAL("vkQueueSubmit(g_vk.queue, 1, &si, fence) failed: %d (%s:%d)\n", sr, __FILE__, __LINE__);
     }
     if (HITCH_ON) hitch_add(HC_SUBMIT, plat_now_ns() - t0, 0);
@@ -523,13 +551,28 @@ static void lost_logcat(void) {
 // of Android 10 (1.1.87, #160, #191) retires a batch that faulted, its fence signalled, and refuses the next submission
 // (KGSL's EPROTO: "the context faulted before"), so 0.1.9.1's report named only that next one, an empty submission.
 #define LOST_FINISHED 4
-static void lost_report(const char *where) {
+static void lost_dump(const char *what, const char *where);
+static void lost_report_as(const char *what, const char *where) {
     static _Atomic int once;
     if (atomic_exchange(&once, 1)) return;
+    lost_dump(what, where);
+}
+// (a waiting thread) a submission the GPU has not finished in 10 s: what it and the ones around it held, once a session.
+// A PowerVR GE8300 (Helio A22, Discord 1575660066529345576) took 35 to 53 s over one, several times a session, in Arctic
+// Ridge's areas 6 and 7 and the Jungle's 6 with Toaster and Shadows Off, and Android then closed the game for memory:
+// nothing in its log said what that submission drew
+static void lost_report_slow(uint64_t seq) {
+    static _Atomic int once;
+    if (atomic_exchange(&once, 1)) return;
+    char what[96];
+    snprintf(what, sizeof what, "submission %llu not finished in 10 s", (unsigned long long)seq);
+    lost_dump(what, "a wait");
+}
+static void lost_dump(const char *what, const char *where) {
     uint64_t done = g_vk.has_timeline ? 0 : atomic_load(&fence_done), last = submit_seq + 1;
     if (g_vk.has_timeline && vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &done) != VK_SUCCESS) done = 0;
-    LOG("[vk] device lost (%s): submission %llu was being submitted, %llu known finished; the last finished and the work since:\n",
-        where, (unsigned long long)last, (unsigned long long)done);
+    LOG("[vk] %s (%s): submission %llu was being submitted, %llu known finished; the last finished and the work since:\n",
+        what, where, (unsigned long long)last, (unsigned long long)done);
     uint64_t first = last >= SUBS ? last - SUBS + 1 : 1;
     if (done >= LOST_FINISHED && done + 1 - LOST_FINISHED > first) first = done + 1 - LOST_FINISHED;
     for (uint64_t q = first; q <= last; q++) {
@@ -836,7 +879,8 @@ static void staging_trim(void) {
     next = now + 1000000000ull;
     uint64_t done = vk_completed_seq(), freed = 0, idle = trim_now ? 0 : memory_short(now) ? 2000000000ull : STAGING_IDLE_NS;
     int n = 0;
-    for (int i = nchunks - 1; i >= 0 && nchunks > 1; i--) {
+    const int most = trim_now || !vk_pvr_gentle_trim() ? nchunks : 1;  // (a PowerVR: one chunk a turn, vk_pvr_gentle_trim)
+    for (int i = nchunks - 1; i >= 0 && nchunks > 1 && n < most; i--) {
         Chunk *c = &chunks[i];
         if (i == active || c->seq > done || now - c->picked_ns < idle) continue;
         freed += c->size, n++;
@@ -851,7 +895,8 @@ static void staging_trim(void) {
         nchunks--;
     }
     static int nlog;
-    if (n && nlog++ < 6) LOG("[vk] staging: %d idle chunk(s) given back (%llu MB), %d kept\n", n, (unsigned long long)(freed >> 20), nchunks);
+    if (n && nlog++ < (vk_pvr_gentle_trim() ? 200 : 6))
+        LOG("[vk] staging: %d idle chunk(s) given back (%llu MB), %d kept\n", n, (unsigned long long)(freed >> 20), nchunks);
 #endif
 }
 
@@ -1109,7 +1154,9 @@ void vk_exec_mem(uint64_t *staging, int *nstaging, uint64_t *vc) {
 static void vc_drop(VcEnt *e);
 
 // (phones, every 2 s from vk_submit_extra) entries no submission used in the last VC_IDLE_NS go: their buffers are
-// destroyed once the submissions that used them are done (vk_defer_buffer)
+// destroyed once the submissions that used them are done (vk_defer_buffer). On a PowerVR at most VC_PVR_STEP a turn, the
+// least recently used first (vk_pvr_gentle_trim).
+#define VC_PVR_STEP (24ull << 20)
 static void vc_trim(void) {
 #ifdef __ANDROID__
     static uint64_t next, hist_t[16], hist_seq[16];
@@ -1125,12 +1172,21 @@ static void vc_trim(void) {
         if (now - hist_t[i] >= idle && hist_seq[i] > before) before = hist_seq[i];
     uint64_t freed = 0;
     int n = 0;
-    if (before && vc_bytes)
+    if (before && vc_bytes && !trim_now && vk_pvr_gentle_trim()) {
+        while (freed < VC_PVR_STEP) {  // (the least recently used idle entry, again and again)
+            int lru = -1;
+            for (int i = 0; i < VC_TAB; i++)
+                if (vc_tab[i].buf && vc_tab[i].used_seq < before && (lru < 0 || vc_tab[i].used_seq < vc_tab[lru].used_seq)) lru = i;
+            if (lru < 0) break;
+            freed += vc_tab[lru].size, n++, vc_drop(&vc_tab[lru]);
+        }
+    } else if (before && vc_bytes)
         for (int i = 0; i < VC_TAB; i++)
             if (vc_tab[i].buf && vc_tab[i].used_seq < before) freed += vc_tab[i].size, n++, vc_drop(&vc_tab[i]);
     static int nlog;
-    if (n && nlog++ < 6) LOG("[vk] vertex cache: %d idle range(s) dropped (%llu MB), %llu MB kept\n", n, (unsigned long long)(freed >> 20),
-                             (unsigned long long)(vc_bytes >> 20));
+    if (n && nlog++ < (vk_pvr_gentle_trim() ? 200 : 6))
+        LOG("[vk] vertex cache: %d idle range(s) dropped (%llu MB), %llu MB kept\n", n, (unsigned long long)(freed >> 20),
+            (unsigned long long)(vc_bytes >> 20));
     // (over the budget, VC_HOT_FRAMES: back under it, least recently used first, with what the frames no longer draw from)
     uint64_t over_freed = 0;
     while (vc_bytes > VC_BUDGET) {
@@ -1299,11 +1355,11 @@ static JobQueue translate_q = {NULL, NULL, NULL, NULL, PTHREAD_MUTEX_INITIALIZER
 
 // The compile workers (SPIR-V, modules, pipelines): 3. A desktop has cores to spare: half its logical processors, 3 to
 // 6, so a burst of new pipelines ends sooner; on Windows below the game's threads' priority, so they don't compete.
-// A PowerVR: one, its driver compiling one thing at a time anyway (device.c one_compiler_install).
+// A PowerVR or a Maleoon: one, its driver compiling one thing at a time anyway (device.c one_compiler_install).
 static int compile_workers(void) {
     const char *e = getenv("MHGU_COMPILE_WORKERS");
     if (e && atoi(e) > 0) return atoi(e) < 16 ? atoi(e) : 16;
-    if (vk_gpu_powervr()) return 1;
+    if (vk_gpu_powervr() || vk_gpu_maleoon()) return 1;
 #ifdef __ANDROID__
     return 3;
 #else
@@ -1729,7 +1785,11 @@ void vk_exec_init(void) {
     bool on = vk_v11_switches() == V11_ALL;
     perf.rodepth = perf_env("MHGU_PERF_RODEPTH", on ? 1 : 0);
     perf.shadow_clear = perf_env("MHGU_PERF_SHADOW_CLEAR", on ? 2 : 0);
-    perf.fxaa_copydraw = perf_env("MHGU_PERF_FXAA_COPYDRAW", on ? 1 : 0);
+    // (1.1) And on a PowerVR: FXAA Off's copy of each frame went to its driver's transfer queue, which after a minute or two
+    // refused a submission ("RGXQueueTransfer failed ... PVRSRV_ERROR_NOT_SUPPORTED", "Sub-command type 3 failed",
+    // vkQueueSubmit -2) on GE8320 phones (Discord 1575895010056994928, 1577864221000081539): drawn in the next pass instead,
+    // the bytes compared once with the copy as on any GPU (fill_check: different, the copy stays)
+    perf.fxaa_copydraw = perf_env("MHGU_PERF_FXAA_COPYDRAW", on || vk_gpu_powervr() ? 1 : 0);
     if (!g_vk.has_timeline) fence_init();
 #ifdef _WIN32
     ready_event = plat_event_new();  // (NULL: the draws wait on winpthreads' condition variable)
@@ -2879,7 +2939,14 @@ static void begin_pass(void) {
     ui_meownster_pass = false;
     ui_menu_pass = false;
     ui_window_pass = false;
-    ui_menu_open = touch_game_menu();
+    {   // (tests, MHGU_HUD_MENU_TEST=<n>: a menu of the game's taken as open for n frames, then not for n, and so on, as
+        // the touch controls can take a window of the game's in a hunt for one)
+        static int menu_test = -1, said = -1;
+        if (menu_test < 0) menu_test = getenv("MHGU_HUD_MENU_TEST") ? atoi(getenv("MHGU_HUD_MENU_TEST")) : 0;
+        int on = menu_test > 0 && (g_present_count / (uint64_t)menu_test) % 2 == 1;
+        if (menu_test > 0 && on != said) said = on, LOG("[hud] menu test: %s at frame %llu\n", on ? "a menu" : "none", (unsigned long long)g_present_count);
+        ui_menu_open = touch_game_menu() || on;
+    }
     ui_nrecent = 0;
     pass_msaa = false;
     // (MSAA: a colour target 3D models were drawn into lately (ms_expand), while they are; once they are not, it is like
@@ -3581,12 +3648,192 @@ static void save_glsl(const char *src, uint64_t addr, const char *suffix) {
     if (f) { fputs(src, f); fclose(f); }
 }
 
+// ---- The PS1 filter's wobble and bent textures ([Graphics] PS1Filter, 1.0.1.1). A draw of the 3D world's (ps1_world)
+// gets its program with ShaderKey.glsl = PS1_GLSL: the translator reads it as true, so the same GLSL comes out, but the
+// keys differ, so the variant has program-cache entries and pipelines of its own while SHADER_ID and every cache of the
+// plain programs stay as they were. compile_program edits its sources here:
+//  - the vertex shader's main is renamed and called from a new one, which then puts the vertex on a grid of 240 cells
+//    across each axis of the picture (PS1_GRID: the console's 240 lines, and its whole-pixel vertices: polygons wobble
+//    as they move), as MH4U for Android's filter does (mh4n vertex_shader.cpp, VertexShaderConfig::ps1). A finer grid
+//    across (426 cells, square ones) wobbled too little to see on a phone (the owner, Galaxy S25);
+//  - the varyings the fragment shader samples textures with as they come in (a register loaded from one and used in a
+//    texture call before it changes: ps1_texcoords) are interpolated without perspective in both stages, so textures
+//    bend across big polygons, as the console drew them. Not every varying, as MH4U's w = 1 does: the lighting's and the
+//    shadows' (normals, positions, shadow-map coordinates) bent too blackened the camp's item box and the hunter in
+//    blocks (PC). Only where the translator reads varyings as they are (maxwell_ipa_fold, the usual); without it (a
+//    Mali on Vulkan 1.1: translate.c) the wobble alone.
+// The first time the filter is on, these programs are translated and built on the workers: the plain ones draw
+// meanwhile (draw()).
+#define PS1_GLSL 2
+#define PS1_GRID "vec2(120.0, 120.0)"  // (half the cells across each axis: the clip space's -1..1)
+
+static char *str_swap(char *s, const char *old, const char *with) {  // (the first `old` in s becomes `with`; s freed)
+    char *at = s ? strstr(s, old) : NULL;
+    if (!at) return s;
+    size_t a = (size_t)(at - s), lo = strlen(old), lw = strlen(with), n = strlen(s);
+    char *r = malloc(n - lo + lw + 1);
+    if (!r) return s;
+    memcpy(r, s, a), memcpy(r + a, with, lw), memcpy(r + a + lw, at + lo, n - a - lo + 1);
+    free(s);
+    return r;
+}
+
+// The varyings (bit k: vk) a fragment shader's texture calls read straight from a register loaded from them
+static uint32_t ps1_texcoords(const char *fs) {
+    int8_t from[512];  // (register -> the varying it holds as it came in, -1 none)
+    memset(from, -1, sizeof from);
+    uint32_t mask = 0;
+    for (const char *l = fs; l && *l;) {
+        const char *e = strchr(l, '\n');
+        size_t n = e ? (size_t)(e - l) : strlen(l);
+        char line[1024];
+        if (n >= sizeof line) n = sizeof line - 1;
+        memcpy(line, l, n), line[n] = 0;
+        l = e ? e + 1 : NULL;
+        const char *t = line;
+        while (*t == ' ') t++;
+        int r, v, c;
+        char end[4] = "";
+        if (sscanf(t, "r%d = as_u(v%d[%d])%3s", &r, &v, &c, end) == 4 && !strcmp(end, ";") && r >= 0 && r < 512 && v >= 0 &&
+            v < 32) {
+            from[r] = (int8_t)v;
+            continue;
+        }
+        const char *call = strstr(line, "texture");
+        if (call && (strstr(call, "texture(") || strstr(call, "textureLod(") || strstr(call, "textureGrad(") ||
+                     strstr(call, "textureOffset(")))
+            for (const char *u = strstr(call, "as_f(r"); u; u = strstr(u + 6, "as_f(r")) {
+                int q = atoi(u + 6);
+                if (q >= 0 && q < 512 && from[q] >= 0) mask |= 1u << from[q];
+            }
+        for (const char *a = strstr(line, " = "); a; a = strstr(a + 3, " = ")) {  // (registers written here: no longer)
+            const char *s = a;
+            while (s > line && s[-1] >= '0' && s[-1] <= '9') s--;
+            if (s > line && s[-1] == 'r' && s < a && (s - 1 == line || s[-2] == ' ' || s[-2] == ';' || s[-2] == '{')) {
+                int q = atoi(s);
+                if (q >= 0 && q < 512) from[q] = -1;
+            }
+        }
+    }
+    return mask;
+}
+
+// The PS1 variant's sources (malloc'd; NULL: the shader as it was)
+static char *ps1_vs(const char *src, uint32_t affine) {
+    char *s = strdup(src);
+    char *r = str_swap(s, "\nvoid main() {", "\nvoid ps1_main() {");
+    if (!r || !strstr(r, "void ps1_main() {")) { free(r); return NULL; }
+    for (int k = 0; k < 32; k++)
+        if (affine >> k & 1) {
+            char o[64], w[80];
+            snprintf(o, sizeof o, "layout(location = %d) out vec4 v%d;", k, k);
+            snprintf(w, sizeof w, "layout(location = %d) noperspective out vec4 v%d;", k, k);
+            r = str_swap(r, o, w);
+        }
+    size_t n = strlen(r);
+    static const char tail[] =
+        "void main() {\n"
+        "  ps1_main();\n"
+        "  if (gl_Position.w > 0.0)\n"
+        "    gl_Position.xy = round(gl_Position.xy / gl_Position.w * " PS1_GRID ") / " PS1_GRID " * gl_Position.w;\n"
+        "}\n";
+    char *out = malloc(n + sizeof tail + 1);
+    if (!out) { free(r); return NULL; }
+    memcpy(out, r, n), out[n] = '\n', memcpy(out + n + 1, tail, sizeof tail);
+    free(r);
+    return out;
+}
+static char *ps1_fs(const char *src, uint32_t affine) {
+    if (!affine) return NULL;
+    char *r = strdup(src);
+    for (int k = 0; k < 32; k++)
+        if (affine >> k & 1) {
+            char o[64], w[80];
+            snprintf(o, sizeof o, "layout(location = %d) in vec4 v%d;", k, k);
+            snprintf(w, sizeof w, "layout(location = %d) noperspective in vec4 v%d;", k, k);
+            r = str_swap(r, o, w);
+        }
+    return r;
+}
+
+// ---- (fix1208) [Performance] NearLeaves: the see-through plants at the camera fade away (Discord 1576425279092555796: with
+// the camera in a bush, as in the Primal Forest's area 9 or the Misty Peaks' area 7, layers of leaves cover the screen
+// and the FPS fall on a phone). A draw of the 3D world's (ps1_world) with cut-outs (an alpha test, alpha to coverage or a
+// discard in its shader: the leaves, ferns and grass of an area's model, uStage's, and the grass fields) gets its program
+// with ShaderKey.glsl = NEAR_GLSL (PS1_NEAR_GLSL with the PS1 filter's wobble): the same GLSL with keys of its own, as
+// PS1_GLSL's, and compile_program puts a test first in its fragment shader (near_fs): a fragment nearer the camera than
+// NEAR_IN is discarded before anything is read, and from there to NEAR_OUT a 4x4 pattern lets more and more of them
+// through (the same pixels in the scene's depth pre-pass and in its colour draws, which still match). The distance is
+// the fragment's clip w (1 / gl_FragCoord.w: along the camera's axis, in the game's units, a hunter about 170 tall); a
+// draw with w = 1 (no perspective) is left alone. Off by default: drawn as always.
+// (Measured on the PC, Jurassic Frontier's area 4: a plant behind the hunter faded at 500..800, the hunter's feet nearer.)
+//   MHGU_NEAR_LEAVES=<in>,<out>  (tests) other distances; MHGU_NEAR_LEAVES_RINGS=<n>: bands n deep, every other one left
+//                                out (how far things are); MHGU_CONTROL "nearleaves 0|1": the option off or on
+#define NEAR_GLSL 3
+#define PS1_NEAR_GLSL 4
+#define NEAR_IN 90.0f
+#define NEAR_OUT 220.0f
+static bool glsl_ps1(uint8_t g) { return g == PS1_GLSL || g == PS1_NEAR_GLSL; }
+static bool glsl_near(uint8_t g) { return g == NEAR_GLSL || g == PS1_NEAR_GLSL; }
+static char *near_fs(const char *src) {
+    static float in = -1.0f, out = NEAR_OUT;
+    if (in < 0.0f) {
+        in = NEAR_IN;
+        const char *e = getenv("MHGU_NEAR_LEAVES");
+        if (e) sscanf(e, "%f,%f", &in, &out);
+        if (!(out > in)) out = in + 1.0f;
+    }
+    char fn[768];
+    const char *ring = getenv("MHGU_NEAR_LEAVES_RINGS");  // (tests: bands <n> units deep, every other one left out)
+    if (ring && atof(ring) > 0)
+        snprintf(fn, sizeof fn,
+                 "bool near_cut() {\n"
+                 "  if (abs(gl_FragCoord.w - 1.0) < 1e-6) return false;\n"
+                 "  return mod(floor(1.0 / gl_FragCoord.w / %.1f), 2.0) > 0.5;\n"
+                 "}\n"
+                 "void main() {\n"
+                 "  if (near_cut()) discard;\n",
+                 atof(ring));
+    else
+    snprintf(fn, sizeof fn,
+             "bool near_cut() {\n"
+             "  if (abs(gl_FragCoord.w - 1.0) < 1e-6) return false;\n"
+             "  float d = 1.0 / gl_FragCoord.w;\n"
+             "  if (d >= %.1f) return false;\n"
+             "  if (d < %.1f) return true;\n"
+             "  const float m[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);\n"
+             "  ivec2 q = ivec2(gl_FragCoord.xy) & 3;\n"
+             "  return (d - %.1f) * %.6f < m[q.y * 4 + q.x] + 0.5;\n"
+             "}\n"
+             "void main() {\n"
+             "  if (near_cut()) discard;\n",
+             out, in, in, 16.0f / (out - in));
+    char *r = strdup(src);
+    if (!r || !strstr(r, "void main() {\n")) {
+        static _Atomic int nlog;
+        if (atomic_fetch_add(&nlog, 1) < 1) LOG("[nearleaves] a fragment shader without its main as expected: drawn as always\n");
+        return r;
+    }
+    return str_swap(r, "void main() {\n", fn);
+}
+
 static void compile_program(void *arg) {
     Prog *p = arg;
     uint64_t t0 = plat_now_ns();
     size_t nv = 0, nf = 0;
-    uint32_t *sv = vk_glsl_to_spirv(p->vi->msl, STAGE_VERTEX, "vs", &nv);
-    const char *fsrc = p->fi->msl;
+    char *ps1v = NULL, *ps1f = NULL;  // (the PS1 filter's variant, above)
+    if (glsl_ps1(p->vkey.glsl)) {
+        uint32_t affine = maxwell_ipa_fold && vk_ps1_part(PS1_AFFINE) ? ps1_texcoords(p->fi->msl) : 0;
+        ps1v = vk_ps1_part(PS1_WOBBLE) ? ps1_vs(p->vi->msl, affine) : NULL;
+        ps1f = ps1_fs(p->fi->msl, affine);
+        static _Atomic int nlog;
+        if (atomic_fetch_add(&nlog, 1) < 3)
+            LOG("[ps1] program %llx/%llx: wobble %s, bent textures on varyings %#x\n", (unsigned long long)p->code[0],
+                (unsigned long long)p->code[1], ps1v ? "on" : "not possible", affine);
+    }
+    uint32_t *sv = vk_glsl_to_spirv(ps1v ? ps1v : p->vi->msl, STAGE_VERTEX, "vs", &nv);
+    char *nearf = glsl_near(p->vkey.glsl) ? near_fs(ps1f ? ps1f : p->fi->msl) : NULL;  // (NearLeaves' variant, above)
+    const char *fsrc = nearf ? nearf : ps1f ? ps1f : p->fi->msl;
     char *over = NULL;
     if (getenv("MHGU_GLSL_OVERRIDE")) {  // (debug) glsl_override/<code address>_fs.glsl replaces the translated shader
         char path[96];
@@ -3604,6 +3851,9 @@ static void compile_program(void *arg) {
     }
     uint32_t *sf = sv ? vk_glsl_to_spirv(fsrc, STAGE_FRAGMENT, "fs", &nf) : NULL;
     free(over);
+    free(nearf);
+    free(ps1v);
+    free(ps1f);
     if (!sv || !sf) { free(sv); free(sf); set_state(&p->state, 2, p->t_req); prewarm_pipelines(p); return; }
     p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
     p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
@@ -4949,6 +5199,16 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         // (a window on this layer, the multiplayer menu or the hub's form: a stretched panel, which the
                         // HUD's parts here never are, in a hunt: the touch controls' menu detection)
                         if (fabsf(m[0]) > 2.0f && fabsf(m[5]) > 2.0f) ui_menu_drawn(), ui_panel_frame = g_present_count;
+                        // (fix1208) the training's advice ("A Word from the Mastah!", Village training: quest 30260) has
+                        // its button guide here, bottom right: Close (A) with its icon at y 640, Toggle Display (X) at y
+                        // 674 (x 1102 in Spanish: the box keeps the right edge, so the icons' x follows the words'
+                        // length). Hidden with X, the window goes and the guide's second row stays, and the game holds
+                        // the hunter until X shows it again and A closes it (runtime/touch.cpp touch_hud_guide: in a
+                        // training quest only)
+                        if (fabsf(m[0] - 1.0f) < 0.01f && fabsf(m[5] - 1.0f) < 0.01f && pos_x > 860.0f && pos_x < 1160.0f) {
+                            if (fabsf(pos_y - 640.0f) < 0.5f) touch_hud_guide(0);
+                            else if (fabsf(pos_y - 674.0f) < 0.5f) touch_hud_guide(1);
+                        }
                         // 100.0: Hunter Arts HUD and bottom right prompts (y > 600) -> Bottom anchor
                         // Target cam selector (right edge, y 42..82: x > 1000, y < 360) -> Top anchor, so it stays by the minimap.
                         // (Windows centered on this layer, x 640, must stay one piece: they keep the Bottom anchor.)
@@ -5035,11 +5295,18 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         vanchor = V_TOP;
                         // the minimap: its picture (one piece at 1114, 225 in both of its zooms; not drawn under the hunt's
                         // menus) and the icons over it, in its box. Under a menu its icons, which move, go with the map
-                        // while its picture is at its place
+                        // while its picture is at its place: this frame's or the last one's, as the game draws the icons
+                        // before the picture in some areas (Frozen Seaway's 6: the arrow and the monster's mark first) -
+                        // with a window of the game's taken for a menu there, the icons stayed on the screen, the map hidden
+                        // by its button (Discord 1573891942293569686, area 7, the touch controls' arrangement)
                         static uint64_t map_frame;
-                        if (hunt_hud && pos_x >= 975.0f && pos_x <= 1255.0f && pos_y >= 92.0f && pos_y <= 365.0f) {
+                        // (with no menu open every piece of this layer in a hunt is the minimap's, in its box or not: the
+                        // only ones seen here; a zone's own piece of a map not yet revealed may lie past the box)
+                        bool in_box = pos_x >= 975.0f && pos_x <= 1255.0f && pos_y >= 92.0f && pos_y <= 365.0f;
+                        if (hunt_hud && (in_box || (!ui_menu_open && !town))) {
                             bool picture = fabsf(pos_x - 1114.0f) < 3.0f && fabsf(pos_y - 225.0f) < 3.0f;
-                            if (picture ? hud_accept(HP_MAP, pos_z, pos_x, pos_y) : !ui_menu_open || map_frame == g_present_count) {
+                            if (picture ? hud_accept(HP_MAP, pos_z, pos_x, pos_y)
+                                        : !ui_menu_open || (map_frame && map_frame + 1 >= g_present_count)) {
                                 part = HP_MAP;
                                 if (picture) map_frame = g_present_count;
                             }
@@ -5214,6 +5481,22 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
 
 static int32_t fsr_cap_base;  // (FSR capture draw: its FSR_CAP_BASE_BINDING value, stage_set)
 
+// ([Performance] Shadows Off) a shadow atlas whose draws are left out (shadow_skipped) is never read: a texel at the far
+// depth instead (textures.c vk_far_depth_view). The atlas is cleared once when its draws are first left out, but what its
+// memory holds after that is up to the driver and the GPU: on the Steam Deck (radv) and a PowerVR BXM-8-256 the terrain
+// strobed every other frame with Shadows Off, in Dunes and Ruined Pinnacle (Discord 1573077780352999505,
+// 1571717082025041930), and the PC's never showed it. Reading one texel is also cheaper than the 12.6 MB atlas.
+// MHGU_SHADOW_FAR=0: the atlas itself, as before (tests); MHGU_SHADOW_POISON=1 (tests): the skipped atlas is cleared each
+// frame to the near depth on odd frames and the far one on even frames, an atlas whose contents change between frames.
+static uint32_t shadow_off_gen = 1;  // (shadow_skipped: Shadows turned Off again, every atlas cleared again)
+static bool shadow_far(const NvnTexture *t) {
+    static int on = -1;
+    if (on < 0) on = !getenv("MHGU_SHADOW_FAR") || atoi(getenv("MHGU_SHADOW_FAR")) != 0;
+    const TexBackend *b = t->backend;
+    return on && b && b->image && (b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && b->shadow_off_gen == shadow_off_gen &&
+           b->shadow_off_image == b->image && !config_live_shadows();
+}
+
 static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo *out) {
     ShaderTexture *stx = &si->tex[i];
     int slot = ((int)stx->handle_offset - 0x20) / 8;  // 64-bit handles from offset 0x20
@@ -5226,6 +5509,11 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
         NvnTexEntry *e = &((NvnTexEntry *)st.tpool->entries)[tic];
         if (e->tex) {
             view = vk_view(g_fsr_on ? vk_fsr_map(e->tex, false) : e->tex, &e->view, e->has_view, false, stx->type);  // (FSR)
+            if (shadow_far(e->tex)) {  // (Shadows Off: a skipped atlas, never read)
+                TexBackend *ab = e->tex->backend;
+                VkImageView fv = vk_far_depth_view(ab->format, ab->aspect, stx->type);
+                if (fv) view = fv, tb = NULL;
+            }
             for (int k = 0; k < nfeedback; k++)
                 if (e->tex == feedback_tex[k] && (stx->type == TEXTYPE_2D || stx->type == TEXTYPE_2D_ARRAY)) {
                     if (stx->type == TEXTYPE_2D_ARRAY) view = vk_dummy_view(TEXTYPE_2D_ARRAY);  // (as a copy's has always been)
@@ -5640,6 +5928,10 @@ static bool lowend_was_skipped(NvnTexture *t) {
 #define BLOOM_FIRST_FS_HASH 0x6be2f1217dae4cbfull  // the picture to half size
 #define BLOOM_ADD_FS_HASH 0x414c7689cdfe5a68ull    // one result into the picture
 #define BLOOM_GLOW_FS_HASH 0xb505f15693063946ull   // the other, at the start of the HUD
+// (v11, B4: MHGU_BLOOM_TRACE and MHGU_BLOOM_PART, below) which of the two draws into the picture is which: the depth of
+// field's (the blurred picture mixed in where it is far) and the bloom's (the glow added)
+#define BLOOM_PART_DOF BLOOM_ADD_FS_HASH
+#define BLOOM_PART_GLOW BLOOM_GLOW_FS_HASH
 static bool bloom_open;
 static uint64_t bloom_frame;
 
@@ -5651,8 +5943,61 @@ static bool small_target(void) {
 // [Performance] Bloom Off (Low-end mode sets it so): the bloom and depth of field chain is left out. Not with FSR's
 // upscaling, whose start of the HUD is found from these post passes (fsr.c); Low-end mode's plain scaling (g_fsr_on
 // too, without g_config.fsr) has always gone with it.
+// (v11, research for Bloom and Depth of field apart) MHGU_BLOOM_TRACE=1: once per program of the chain (from its first
+// pass to its two adds, as lowend_skipped finds it), its hash, its target and what it reads (size and NVN format);
+// MHGU_BLOOM_PART=add|glow: that add alone left out (the chain drawn), to see which of the two is which
+static void bloom_trace(Prog *pr, uint64_t h) {
+    static int on = -1;
+    if (on < 0) on = getenv("MHGU_BLOOM_TRACE") != NULL;
+    if (!on) return;
+    static uint64_t seen[64];
+    static int nseen;
+    for (int i = 0; i < nseen; i++)
+        if (seen[i] == h) return;
+    if (nseen < 64) seen[nseen++] = h;
+    char list[300];
+    int n = 0;
+    list[0] = 0;
+    for (int i = 0; i < pr->fi->ntex && n < 260; i++) {
+        NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
+        n += snprintf(list + n, sizeof list - (size_t)n, " %ux%u f%#x", t ? t->width : 0, t ? t->height : 0, t ? t->format : 0);
+    }
+    NvnTexture *to = st.rt.ncolor ? st.rt.color[0] : NULL;
+    LOG("[bloom] frame %llu fs %016llx%s into %ux%u f%#x, reads%s\n", (unsigned long long)g_present_count,
+        (unsigned long long)h, h == BLOOM_FIRST_FS_HASH ? " (first)" : h == BLOOM_ADD_FS_HASH ? " (add)" : h == BLOOM_GLOW_FS_HASH ? " (glow)" : "",
+        to ? to->width : 0, to ? to->height : 0, to ? to->format : 0, list);
+}
+static bool bloom_part_skipped(uint64_t h) {
+    static int part = -1;
+    if (part < 0) {
+        const char *e = getenv("MHGU_BLOOM_PART");
+        part = !e ? 0 : !strcmp(e, "add") ? 1 : !strcmp(e, "glow") ? 2 : 0;
+    }
+    return (part == 1 && h == BLOOM_ADD_FS_HASH) || (part == 2 && h == BLOOM_GLOW_FS_HASH);
+}
 static bool lowend_skipped(Prog *pr) {
-    if (config_live_bloom() || g_config.fsr) { bloom_open = false; return false; }
+    {  // (v11 research, above)
+        static int tracing = -1;
+        if (tracing < 0) tracing = getenv("MHGU_BLOOM_TRACE") != NULL || getenv("MHGU_BLOOM_PART") != NULL;
+        if (tracing) {
+            const uint64_t h = prog_fs_hash(pr);
+            static bool in_chain;
+            static uint64_t chain_frame;
+            if (h == BLOOM_FIRST_FS_HASH) in_chain = true, chain_frame = g_present_count;
+            if (in_chain && (chain_frame != g_present_count || !small_target())) in_chain = false;
+            if (in_chain || h == BLOOM_ADD_FS_HASH || h == BLOOM_GLOW_FS_HASH) bloom_trace(pr, h);
+            if (bloom_part_skipped(h)) return true;
+        }
+    }
+    // (v11, B4) Bloom and DepthOfField apart: with one of them off, only its own draw into the picture is left out (the
+    // chain both read is drawn for the other); with both off, the whole chain, as before. Never with FSR (above)
+    const bool bloom = config_live_bloom(), dof = config_live_dof();
+    if ((bloom && dof) || g_config.fsr) { bloom_open = false; return false; }
+    if (bloom || dof) {
+        bloom_open = false;
+        const uint64_t hp = prog_fs_hash(pr);
+        return (!bloom && hp == BLOOM_PART_GLOW) || (!dof && hp == BLOOM_PART_DOF);
+    }
     uint64_t h = prog_fs_hash(pr);
     if (h == BLOOM_FIRST_FS_HASH) bloom_open = true, bloom_frame = g_present_count;
     if (bloom_open && (bloom_frame != g_present_count || !small_target())) bloom_open = false;
@@ -5766,13 +6111,14 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
 // atlas has a new TexBackend (0: not cleared), even where its NvnTexture's memory, or its image's handle, was another's.
 // And the same atlas again when its image was made anew. Shadows turned On then Off again: all of them cleared again.
 static bool shadow_skipped(void) {
-    static uint32_t off_gen = 1;
+    uint32_t off_gen;
     static bool was_on = true;
     if (config_live_shadows()) {
         was_on = true;
         return false;
     }
-    if (was_on) was_on = false, off_gen++;
+    if (was_on) was_on = false, shadow_off_gen++;
+    off_gen = shadow_off_gen;
     if (st.rt.ncolor) return false;
     NvnTexture *d = st.rt.depth;
     if (!d || (d->width < 512 && d->height < 512) || (d->width == g_render_size[0] && d->height == g_render_size[1])) return false;
@@ -5788,6 +6134,36 @@ static bool shadow_skipped(void) {
         }
     }
     renderer_mark_gpu_owned(d);  // (not to be uploaded from the guest's memory when sampled)
+    {   // (MHGU_SHADOW_POISON=1, tests: see shadow_far)
+        static int poison = -1;
+        static uint64_t poisoned_frame;
+        static const TexBackend *poisoned;
+        if (poison < 0) poison = getenv("MHGU_SHADOW_POISON") ? atoi(getenv("MHGU_SHADOW_POISON")) : 0;
+        if (poison && b && (poisoned_frame != g_present_count || poisoned != b)) {
+            poisoned_frame = g_present_count, poisoned = b;
+            bool relaxed = ui_relax_scissor;
+            ui_relax_scissor = true;
+            clear(-1, 0, NULL, 0, true, (g_present_count & 1) ? 0.0f : 1.0f, false, 0, 0);
+            ui_relax_scissor = relaxed;
+        }
+    }
+    {   // (MHGU_SHADOW_TRACE=1, research: each target whose depth-only draws this leaves out, once: its size, format,
+        // label and viewport, and the frame)
+        static int trace = -1;
+        if (trace < 0) trace = getenv("MHGU_SHADOW_TRACE") ? atoi(getenv("MHGU_SHADOW_TRACE")) : 0;
+        if (trace) {
+            static const NvnTexture *seen[64];
+            static int nseen;
+            bool known = false;
+            for (int i = 0; i < nseen; i++) known |= seen[i] == d;
+            if (!known && nseen < 64) {
+                seen[nseen++] = d;
+                LOG("[vk] shadows off: draws to %ux%u depth (format %u, levels %u, '%s', at %08llx) left out, viewport %.0f,%.0f "
+                    "%.0fx%.0f, frame %llu\n", d->width, d->height, d->format, d->levels, d->label, (unsigned long long)d->addr,
+                    st.viewport[0][0], st.viewport[0][1], st.viewport[0][2], st.viewport[0][3], (unsigned long long)g_present_count);
+            }
+        }
+    }
     return true;
 }
 
@@ -6353,6 +6729,280 @@ void vk_color_fill_flush(TexBackend *b) { if (fill.dst && (!b || b == fill.dst))
 static void fill_copy_flush(void) { if (fill.dst && fill.kind == 1) fill_now(); }  // (a copy, clear or dispatch first)
 void vk_color_fill_forget(TexBackend *b) { if (fill.dst == b || fill.src == b) fill.dst = fill.src = NULL; }
 
+// ================================================================== PS1 filter: 15-bit colour ([Graphics] PS1Filter)
+// The picture b (the 3D picture at the start of the HUD: ps1.c, fsr.c hud_start) in place, as the console's 15-bit
+// colour showed it: 5 bits a channel with a 4x4 ordered (Bayer) dither, fixed on the screen (shaders.c ps1.frag: what
+// stays still keeps its dots, for frame generation too). b is copied aside (ps1_copy, kept for the next frame) and drawn
+// back over itself from the copy in a pass of its own; the game's next draw begins its pass again, as after fsr.c's
+// start of the HUD. sRGB is dithered as its bytes (a UNORM view, as the window image is read). 1.0.1.1.
+static VkDescriptorSetLayout ps1_set_layout;
+static VkPipelineLayout ps1_layout;
+static TexBackend ps1_copy;
+
+static VkPipeline ps1_pipeline(VkRenderPass rp) {
+    static struct { VkRenderPass rp; VkPipeline p; } tab[8];
+    static int n;
+    for (int i = 0; i < n; i++) if (tab[i].rp == rp) return tab[i].p;
+    if (!ps1_layout) {
+        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
+        VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &ps1_set_layout));
+        VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                         .pSetLayouts = &ps1_set_layout};
+        VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &ps1_layout));
+    }
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vk_builtin_shader("resolve.vert"), .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = vk_builtin_shader("ps1.frag"), .pName = "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                 .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
+                                            .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                 .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState att = {.colorWriteMask = 0xF};
+    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                              .attachmentCount = 1, .pAttachments = &att};
+    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2,
+                                           .pDynamicStates = dyn};
+    VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
+                                       .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+                                       .pViewportState = &vs, .pRasterizationState = &rs, .pMultisampleState = &ms,
+                                       .pColorBlendState = &cb, .pDynamicState = &dy, .layout = ps1_layout, .renderPass = rp};
+    VkPipeline p = VK_NULL_HANDLE;
+    if (sync_pipeline(&pi, &p) != VK_SUCCESS) LOG("[ps1] the 15-bit colour pipeline failed\n");
+    if (n < 8) tab[n].rp = rp, tab[n++].p = p;
+    return p;
+}
+
+void vk_ps1_dither(TexBackend *b) {
+    if (!b || !b->image || b->samples != 1 || b->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return;
+    if (fill.dst && (fill.dst == b || fill.src == b)) fill_now();  // (MHGU_PERF_HUDSTART_FUSE: a picture still to be drawn)
+    if (in_pass) vk_end_pass(), st.rt_dirty = true;
+    vk_ms_resolve(b);
+    VkFormat f = b->format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM
+               : b->format == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : b->format;
+    TexBackend *c = &ps1_copy;
+    if (!c->image || c->format != b->format || c->width != b->width || c->height != b->height) {
+        if (c->image) {
+            vk_views_forget(c);
+            vk_defer_image(c->image, c->mem);
+            c->image = VK_NULL_HANDLE;
+        }
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                                .imageType = VK_IMAGE_TYPE_2D, .format = b->format, .extent = {b->width, b->height, 1},
+                                .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        if (vk_create_image(&ci, &c->image, &c->mem) != VK_SUCCESS) {
+            static int nlog;
+            if (nlog++ < 2) LOG("[ps1] no %ux%u image for the 15-bit colour (format %d): the picture stays as it is\n",
+                                b->width, b->height, b->format);
+            c->image = VK_NULL_HANDLE;
+            return;
+        }
+        c->format = b->format, c->base_type = VK_IMAGE_VIEW_TYPE_2D, c->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        c->width = b->width, c->height = b->height, c->depth = c->layers = c->levels = c->samples = 1;
+        c->gpu_owned = true;
+        vk_image_init_layout(vk_upload_cmd(), c->image, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    VkRenderPass rp = render_pass(&f, 1, VK_FORMAT_UNDEFINED, 1, 1);  // (cleared as it begins: every pixel is drawn)
+    VkPipeline p = ps1_pipeline(rp);
+    static const VkComponentMapping id = {0};
+    VkImageView dst = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, f, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView src = vk_image_view(c, VK_IMAGE_VIEW_TYPE_2D, f, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!p || !dst || !src) return;
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkImageCopy r = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                     .extent = {b->width, b->height, 1}};
+    vkCmdCopyImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, c->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    vk_full_barrier(cb);
+    VkDescriptorSet set = vk_alloc_set(ps1_set_layout);
+    VkDescriptorImageInfo ii = {vk_default_sampler(false), src, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+                              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
+    VkRect2D area = {{0, 0}, {b->width, b->height}};
+    VkClearValue cv = {{{0, 0, 0, 0}}};
+    VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp,
+                                .framebuffer = vk_framebuffer(rp, &dst, 1, b->width, b->height), .renderArea = area,
+                                .clearValueCount = 1, .pClearValues = &cv};
+    vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ps1_layout, 0, 1, &set, 0, NULL);
+    VkViewport vp = {0, 0, (float)b->width, (float)b->height, 0, 1};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &area);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cb);
+    vk_full_barrier(cb);
+    ss_forget();  // (its own pipeline, set and state: the next draw sets them all again)
+    b->ms_valid = false;  // (a multisampled image of it holds the picture before this)
+    gp_mark("  ps1 15-bit colour");
+}
+
+// [Display] UpscaleFilter FSR1 (1.0.2, gu-native's suggestion thread and 4U#68: AMD FidelityFX Super Resolution 1.0, MIT,
+// THIRD_PARTY_NOTICES; shaders.c fsr1_easu.frag and fsr1_rcas.frag): the 3D picture (H) scaled up into its stand-in at
+// the HUD's size (H', fsr.c hud_start) by EASU, then sharpened by RCAS, where the plain scaling's blit was. Two
+// full-screen draws in render passes of their own; EASU draws into fsr1_mid (dst's size), which RCAS reads, or straight
+// into dst with a sharpness of 0. Plain Vulkan 1.0 (a sampled image, textureGather): it runs on Vulkan 1.1 drivers, where
+// FSR 3.1 can't. Both read and write through UNORM views, as vk_ps1_dither: the game's gamma-encoded colours, FSR 1's
+// perceptual space. Its cost shows in the "[vk] the minute" line's GPU times
+static VkDescriptorSetLayout fsr1_set_layout;
+static VkPipelineLayout fsr1_layout;
+static TexBackend fsr1_mid;
+// (v11) `which`: 0 EASU, 1 RCAS, 2 SGSR 1 (shaders.c sgsr1.frag: the same layout, one pass)
+static VkPipeline fsr1_pipeline(VkRenderPass rp, int which) {
+    static struct { VkRenderPass rp; int which; VkPipeline p; } tab[12];
+    static int n;
+    for (int i = 0; i < n; i++) if (tab[i].rp == rp && tab[i].which == which) return tab[i].p;
+    if (!fsr1_layout) {
+        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
+        VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &fsr1_set_layout));
+        VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64};
+        VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                         .pSetLayouts = &fsr1_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
+        VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &fsr1_layout));
+    }
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vk_builtin_shader("resolve.vert"), .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = vk_builtin_shader(which == 2 ? "sgsr1.frag" : which ? "fsr1_rcas.frag" : "fsr1_easu.frag"), .pName = "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                 .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
+                                            .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                 .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState att = {.colorWriteMask = 0xF};
+    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                              .attachmentCount = 1, .pAttachments = &att};
+    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2,
+                                           .pDynamicStates = dyn};
+    VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
+                                       .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+                                       .pViewportState = &vs, .pRasterizationState = &rs, .pMultisampleState = &ms,
+                                       .pColorBlendState = &cb, .pDynamicState = &dy, .layout = fsr1_layout, .renderPass = rp};
+    VkPipeline p = VK_NULL_HANDLE;
+    if (sync_pipeline(&pi, &p) != VK_SUCCESS) LOG("[fsr1] the %s pipeline failed\n", which == 2 ? "SGSR 1" : which ? "RCAS" : "EASU");
+    if (n < 12) tab[n].rp = rp, tab[n].which = which, tab[n++].p = p;
+    return p;
+}
+static VkFormat fsr1_unorm(VkFormat f) {
+    return f == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : f == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : f;
+}
+// One full-screen draw of p into dst (w x h), reading src (linear: the sampler's filter) with the push constants
+static void fsr1_draw(VkCommandBuffer cb, VkPipeline p, VkRenderPass rp, VkImageView dst, uint32_t w, uint32_t h,
+                      VkImageView src, bool linear, const float *push, uint32_t push_size) {
+    VkDescriptorSet set = vk_alloc_set(fsr1_set_layout);
+    VkDescriptorImageInfo ii = {vk_default_sampler(linear), src, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &wr, 0, NULL);
+    VkRect2D area = {{0, 0}, {w, h}};
+    VkClearValue cv = {{{0, 0, 0, 0}}};
+    VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp,
+                                .framebuffer = vk_framebuffer(rp, &dst, 1, w, h), .renderArea = area,
+                                .clearValueCount = 1, .pClearValues = &cv};
+    vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fsr1_layout, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, fsr1_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size, push);
+    VkViewport vp = {0, 0, (float)w, (float)h, 0, 1};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &area);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cb);
+    vk_full_barrier(cb);
+}
+bool vk_fsr1_scale(TexBackend *s, TexBackend *d, float sharpness, bool sgsr) {
+    if (!s || !d || !s->image || !d->image || s->samples != 1 || d->samples != 1 || s->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        d->aspect != VK_IMAGE_ASPECT_COLOR_BIT || (s->width >= d->width && s->height >= d->height))
+        return false;
+    if (fill.dst && (fill.dst == s || fill.src == s || fill.dst == d || fill.src == d)) fill_now();
+    if (in_pass) vk_end_pass(), st.rt_dirty = true;
+    vk_ms_resolve(s);
+    const VkFormat fs = fsr1_unorm(s->format), fd = fsr1_unorm(d->format);
+    const bool rcas = !sgsr && sharpness > 0.0f;
+    TexBackend *m = &fsr1_mid;
+    if (rcas && (!m->image || m->format != fd || m->width != d->width || m->height != d->height)) {
+        if (m->image) {
+            vk_views_forget(m);
+            vk_defer_image(m->image, m->mem);
+            m->image = VK_NULL_HANDLE;
+        }
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fd,
+                                .extent = {d->width, d->height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        if (vk_create_image(&ci, &m->image, &m->mem) != VK_SUCCESS) {
+            static int nlog;
+            if (nlog++ < 2) LOG("[fsr1] no %ux%u image for EASU's picture (format %d): scaled plainly\n", d->width, d->height, fd);
+            m->image = VK_NULL_HANDLE;
+            return false;
+        }
+        m->format = fd, m->base_type = VK_IMAGE_VIEW_TYPE_2D, m->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        m->width = d->width, m->height = d->height, m->depth = m->layers = m->levels = m->samples = 1;
+        m->gpu_owned = true;
+        vk_image_init_layout(vk_upload_cmd(), m->image, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    VkRenderPass rp = render_pass(&fd, 1, VK_FORMAT_UNDEFINED, 1, 1);  // (cleared as it begins: every pixel is drawn)
+    VkPipeline pe = fsr1_pipeline(rp, sgsr ? 2 : 0), pr = rcas ? fsr1_pipeline(rp, 1) : VK_NULL_HANDLE;
+    static const VkComponentMapping id = {0};
+    VkImageView src = vk_image_view(s, VK_IMAGE_VIEW_TYPE_2D, fs, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView dst = vk_image_view(d, VK_IMAGE_VIEW_TYPE_2D, fd, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView mid = rcas ? vk_image_view(m, VK_IMAGE_VIEW_TYPE_2D, fd, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT) : VK_NULL_HANDLE;
+    if (!pe || !src || !dst || (rcas && (!pr || !mid))) return false;
+    // FsrEasuCon: the whole picture in, the whole target out
+    const float iw = (float)s->width, ih = (float)s->height, ow = (float)d->width, oh = (float)d->height;
+    const float easu[16] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f,
+                            1.0f / iw, 1.0f / ih, 1.0f / iw, -1.0f / ih,
+                            -1.0f / iw, 2.0f / ih, 1.0f / iw, 2.0f / ih,
+                            0.0f, 4.0f / ih, 0.0f, 0.0f};
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    if (sgsr) {  // (v11) SGSR 1: one draw, its edge sharpness 1 + the sharpness row
+        const float sh = sharpness < 0.0f ? 0.0f : sharpness > 1.0f ? 1.0f : sharpness;
+        const float pc[8] = {1.0f / iw, 1.0f / ih, iw, ih, 1.0f / ow, 1.0f / oh, 1.0f + sh, 0.0f};
+        fsr1_draw(cb, pe, rp, dst, d->width, d->height, src, true, pc, sizeof pc);
+        ss_forget();
+        d->ms_valid = false;
+        gp_mark("  sgsr1");
+        static int nlog;
+        if (nlog++ < 1) LOG("[fsr1] the %ux%u 3D picture scaled up to %ux%u by SGSR 1\n", s->width, s->height, d->width, d->height);
+        return true;
+    }
+    fsr1_draw(cb, pe, rp, rcas ? mid : dst, d->width, d->height, src, true, easu, sizeof easu);
+    if (rcas) {  // FsrRcasCon: stops 2 - 2 x sharpness (FSR's Sharpness's), as a linear amount
+        float sh = sharpness > 1.0f ? 1.0f : sharpness;
+        const float con[4] = {exp2f(-(2.0f - 2.0f * sh)), 0, 0, 0};
+        fsr1_draw(cb, pr, rp, dst, d->width, d->height, mid, false, con, sizeof con);
+    }
+    ss_forget();  // (its own pipelines, sets and state: the next draw sets them all again)
+    d->ms_valid = false;
+    gp_mark("  fsr1 easu + rcas");
+    static int nlog;
+    if (nlog++ < 1)
+        LOG("[fsr1] the %ux%u 3D picture scaled up to %ux%u by FSR 1 (EASU%s)\n", s->width, s->height, d->width, d->height,
+            rcas ? ", then RCAS" : "");
+    return true;
+}
+
 // (FILL_CHECKING, its copies done) the blit's (or copy's) picture and the draw's: the same bytes
 static void fill_check(int kind) {
 #define fc fcs[kind]
@@ -6605,6 +7255,28 @@ static void draw(CmdRec *r, bool indexed) {
         if (pr->loaded) pipe_ahead(pr, (uint32_t)r->x[0], vkey.flip_y, fkey.alpha_func);
         skip_draw(&stat_skip_prog);
         return;
+    }
+    // (fix1208) [Performance] NearLeaves (near_fs): a draw of the 3D world's with cut-outs takes the variant that leaves out
+    // what is at the camera once it is built; till then the plain programs, for every such draw of this frame and the
+    // next (a scene's depth pre-pass and its colour draws must leave out the same pixels, as the PS1 filter's wobble)
+    if (config_live_near_leaves() && !glsl_near(vkey.glsl) && ps1_world() &&
+        (fkey.alpha_func || st.ms[0xC] || (pr->fi && pr->fi->uses_discard))) {
+        static uint64_t near_missing;  // (the frame one was missing in, + 1)
+        ShaderKey nv = vkey, nf = fkey;
+        nv.glsl = nf.glsl = vkey.glsl == PS1_GLSL ? PS1_NEAR_GLSL : NEAR_GLSL;
+        Prog *np = get_program(st.program, &nv, &nf);
+        int ns = np ? atomic_load(&np->state) : 2;
+        if (np && ns != 1 && ns != 2) near_missing = g_present_count + 1;
+        if (ns == 1 && !(near_missing && g_present_count + 1 - near_missing <= 1)) pr = np, vkey = nv, fkey = nf;
+        static uint64_t n_near, n_plain, since;  // (how many such draws take it: every 600 frames, in the log)
+        if (glsl_near(vkey.glsl)) n_near++;
+        else n_plain++;
+        if (!since) since = g_present_count;
+        if (g_present_count - since >= 600) {
+            LOG("[nearleaves] the last %llu frames: %llu draws with cut-outs faded at the camera, %llu plain (not built yet)\n",
+                (unsigned long long)(g_present_count - since), (unsigned long long)n_near, (unsigned long long)n_plain);
+            n_near = n_plain = 0, since = g_present_count;
+        }
     }
     fs_new(pr, (uint32_t)r->x[2]);
     if (fxaa_skipped(pr) || lowend_skipped(pr)) return;
@@ -7174,12 +7846,21 @@ VkRenderPass vk_window_pass(void);
 int vk_window_turn(void);
 static VkPipelineLayout present_layout;
 static VkDescriptorSetLayout present_set_layout;
+// The colour filter, the HDR output (runtime/colour_filter.h) and the PS1 filter's scanlines: their own layout, the vertex
+// stage's 32 bytes as above and the fragment's after them. Neutral colour in SDR without the PS1 filter draws with
+// present_pipeline(0), as before.
+static VkPipelineLayout present_fx_layout;
+#define PRESENT_FX_BYTES 96  // (three rows, the gamma, the HDR's numbers, the scanlines': six vec4)
+#define PS1_SCAN 0.18f       // (the PS1 filter's scanlines: this much darker between lines, a quarter of it less on every
+                             // other picture: 18 % and 13.5 %, as MH4U for Android's)
 
-static VkPipeline present_pipeline(void) {
-    static VkPipeline p;
-    static VkRenderPass made_for;
+// kind 0: the picture as it is (present.frag); 1: with the colour filter (present.color); 2: filter and HDR10 encoding
+// (present.hdr)
+static VkPipeline present_pipeline(int kind) {
+    static VkPipeline pipes[3];
+    static VkRenderPass made_for[3];
     VkRenderPass rp = vk_window_pass();
-    if (p && made_for == rp) return p;
+    if (pipes[kind] && made_for[kind] == rp) return pipes[kind];
     if (!present_layout) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
@@ -7189,11 +7870,18 @@ static VkPipeline present_pipeline(void) {
                                          .pSetLayouts = &present_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
         VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &present_layout));
     }
+    if (kind && !present_fx_layout) {
+        VkPushConstantRange r[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, 32}, {VK_SHADER_STAGE_FRAGMENT_BIT, 32, PRESENT_FX_BYTES}};
+        VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                         .pSetLayouts = &present_set_layout, .pushConstantRangeCount = 2, .pPushConstantRanges = r};
+        VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &present_fx_layout));
+    }
+    VkPipeline *pp = &pipes[kind];
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = vk_builtin_shader("present.vert"), .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = vk_builtin_shader("present.frag"), .pName = "main"}};
+         .module = vk_builtin_shader(kind == 2 ? "present.hdr" : kind == 1 ? "present.color" : "present.frag"), .pName = "main"}};
     VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
@@ -7211,10 +7899,11 @@ static VkPipeline present_pipeline(void) {
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
                                        .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vs,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
-                                       .pColorBlendState = &cb, .pDynamicState = &dy, .layout = present_layout, .renderPass = rp};
-    VK_CHECK(vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p));
-    made_for = rp;
-    return p;
+                                       .pColorBlendState = &cb, .pDynamicState = &dy,
+                                       .layout = kind ? present_fx_layout : present_layout, .renderPass = rp};
+    VK_CHECK(vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, pp));
+    made_for[kind] = rp;
+    return *pp;
 }
 
 // Scanout shows the bytes the game wrote: sRGB images are read through a UNORM view (no decode).
@@ -7226,17 +7915,51 @@ static VkImageView raw_view(TexBackend *b) {
 }
 
 // Inside the window image's render pass (device.c): the game image into (vx, vy, vw, vh).
+bool vk_window_hdr(void);         // (device.c) the window image is HDR10
+float vk_window_hdr_peak(void);   // (device.c) the screen's peak in nits; 0: not known
 void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh) {
     if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
-    VkPipeline p = present_pipeline();
+    // The colour filter ([Colour]) and the HDR output: a few operations in this same draw (runtime/colour_filter.h); all
+    // neutral in SDR, the pipeline and the draw are the ones of before
+    ColourAdjust colour;
+    config_live_colour(&colour);
+    const bool hdr = vk_window_hdr();
+    const bool ps1 = vk_ps1_on(PS1_SCANLINES);  // ([Graphics] PS1Filter: the scanlines, below)
+    const int vignette = config_live_vignette();  // (v11, [Colour] Vignette: runtime/vignette.h)
+    const int kind = hdr ? 2 : colour_neutral(&colour) && !ps1 && !vignette ? 0 : 1;
+    VkPipeline p = present_pipeline(kind);
+    VkPipelineLayout layout = kind ? present_fx_layout : present_layout;
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
     VkDescriptorImageInfo ii = {vk_default_sampler(true), raw_view(b), VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
     vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &ds, 0, NULL);
     ss.known &= ~SS_SETS;  // (not draw's sets any more)
+    if (kind) {
+        ColourMatrix m;
+        colour_matrix(&colour, &m);
+        float fx[PRESENT_FX_BYTES / 4] = {0};
+        memcpy(fx, m.row, sizeof m.row);
+        fx[12] = m.gamma;
+        if (vignette > 0 && vw > 0 && vh > 0) fx[13] = VIGNETTE_MOST * vignette / VIGNETTE_MAX, fx[14] = vw / vh;
+        if (hdr) {
+            int hb, hh;
+            config_live_hdr(&hb, &hh);
+            HdrParams h = hdr_params(hb, hh, vk_window_hdr_peak());
+            fx[16] = h.paper, fx[17] = h.top, fx[18] = h.knee;
+        }
+        if (ps1) {  // ([Graphics] PS1Filter) faint scanlines over the game's picture, its HUD too (the overlay is drawn after
+            // this: the touch controls and the menu never get them), along the picture's lines whatever the panel's turn:
+            // the lines of the 3D picture's grid of about 240 (shaders.c ps1.frag: its height over a whole number), up to
+            // PS1_SCAN darker between them, flickering a little from one picture to the next as an interlaced screen does
+            static unsigned field;
+            uint32_t k = b->height / 240 ? b->height / 240 : 1;
+            fx[20] = 1.0f, fx[21] = (float)b->height / (float)k, fx[22] = (float)(field++ & 1), fx[23] = PS1_SCAN;
+        }
+        vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 32, PRESENT_FX_BYTES, fx);
+    }
     VkViewport vp = {vx, vy, vw, vh, 0, 1};
     // (the window image drawn turned for the panel, device.c MHGU_PERF_PREROTATE: the rectangle turned with it, and the
     // shader samples the picture turned back)
