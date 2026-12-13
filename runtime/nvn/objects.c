@@ -649,7 +649,9 @@ NVN(nvnWindowInitialize) {
     w->interval = (int)G(uint32_t, A(1), 0x20);
     w->active = G(uint32_t, A(1), 0x24) ? (int)G(uint32_t, A(1), 0x24) : w->num;
     SET_HOST(A(0), w);
-    forge_nvn_window(w->textures, w->num);  // (Forge 2.0.0: forge_graphics_getSwapChainTextures)
+    { uint32_t t32[8]; int tn = w->num > 8 ? 8 : w->num;
+      for (int ti = 0; ti < tn; ti++) t32[ti] = (uint32_t)w->textures[ti];
+      forge_nvn_window(t32, tn); }  // (Forge 2.0.0: forge_graphics_getSwapChainTextures)
     LOG("[nvn] window with %d textures\n", w->num);
     RET(1);
 }
